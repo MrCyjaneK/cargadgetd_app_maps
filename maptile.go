@@ -127,6 +127,11 @@ func classOf(layer string, props map[string]interface{}) (kind, rank int) {
 	case strings.Contains(name, "water"):
 		return kindWater, 0
 	case strings.Contains(name, "park") || strings.Contains(name, "landcover") || strings.Contains(name, "landuse") || strings.Contains(name, "leisure"):
+		// Grass, farmland, and sand are the ground fill. A park layer
+		// still draws, even when its class says grass.
+		if groundCover(class) && !strings.Contains(name, "park") {
+			return kindSkip, 0
+		}
 		if strings.Contains(name, "park") || parkClass(class) {
 			return kindPark, 0
 		}
@@ -142,7 +147,18 @@ func classOf(layer string, props map[string]interface{}) (kind, rank int) {
 
 func parkClass(class string) bool {
 	switch class {
-	case "park", "grass", "wood", "forest", "meadow", "garden", "recreation_ground", "scrub", "wetland", "pitch", "cemetery":
+	case "park", "wood", "forest", "meadow", "garden", "recreation_ground", "scrub", "wetland", "pitch", "cemetery":
+		return true
+	default:
+		return false
+	}
+}
+
+// groundCover is landcover that is just the base colour. Painting it
+// filled a city tile with thousands of lawns.
+func groundCover(class string) bool {
+	switch class {
+	case "grass", "farmland", "sand":
 		return true
 	default:
 		return false
@@ -282,6 +298,20 @@ func paintTile(g mapGeom) *image.RGBA {
 	for _, ln := range g.lines {
 		strokeChain(dst, ln.pts, lineThick(ln.rank), ln.ink)
 	}
+	return dst
+}
+
+// rasterizeGeom paints one tile into a fixed bitmap. A blank tile is nil
+// so the sampler can glitch that square. The bitmap is north-up; the frame
+// samples it, so this runs once per tile.
+func rasterizeGeom(g *mapGeom, px int) *image.RGBA {
+	if g == nil || g.blank() || px < 1 {
+		return nil
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, px, px))
+	fillRect(dst, dst.Bounds(), colLand)
+	xf := screenXF{scale: float64(px) / float64(tilePx), cos: 1}
+	paintGeom(dst, xf, tileKey{}, g)
 	return dst
 }
 
@@ -497,10 +527,25 @@ var mapLog = func(format string, args ...any) {
 // enableMapNet starts the background fetcher. Tests turn it off.
 var enableMapNet = true
 
+// tileRasterPx is the bitmap each tile is painted into, once.
+// tilePicCap bounds how many of those bitmaps stay cached.
+const (
+	tileRasterPx = 1024
+	tilePicCap   = 16
+)
+
+// tilePic is the raster of one decoded tile. A nil image is a tile we
+// decoded and that had nothing to draw.
+type tilePic struct {
+	img *image.RGBA
+}
+
 type mapAtlas struct {
 	mu         sync.Mutex
 	geoms      map[tileKey]*mapGeom
 	order      []tileKey
+	pics       map[tileKey]*tilePic
+	picOrder   []tileKey
 	bad        map[tileKey]time.Time
 	want       []tileKey
 	down       bool
@@ -521,9 +566,39 @@ var liveAtlas = newAtlas()
 func newAtlas() *mapAtlas {
 	return &mapAtlas{
 		geoms: map[tileKey]*mapGeom{},
+		pics:  map[tileKey]*tilePic{},
 		bad:   map[tileKey]time.Time{},
 		style: styleOSMBright,
 	}
+}
+
+// picture is the cached raster of k. ok is false when it has not been
+// painted yet. A nil image with ok means the tile decoded empty.
+func (a *mapAtlas) picture(k tileKey) (*image.RGBA, bool) {
+	if a == nil {
+		return nil, false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	pic, ok := a.pics[k]
+	if !ok || pic == nil {
+		return nil, false
+	}
+	return pic.img, true
+}
+
+// rememberPic keeps a raster that was painted off the fetch goroutine.
+// It does not bump the generation: the geometry was already published.
+func (a *mapAtlas) rememberPic(k tileKey, img *image.RGBA) {
+	if a == nil || img == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.geoms[k] == nil {
+		return
+	}
+	a.putPic(k, img)
 }
 
 // prepare returns cached geometry for keys and asks the fetcher for the rest.
@@ -583,6 +658,7 @@ func (a *mapAtlas) ensure() {
 	if a == nil || !enableMapNet {
 		return
 	}
+	a.syncStyle()
 	a.mu.Lock()
 	start := !a.running
 	a.paused = false
@@ -628,6 +704,7 @@ func (a *mapAtlas) loop() {
 			}
 			mapLog("fetch z%d %d,%d", k.z, k.x, k.y)
 			started := time.Now()
+			a.syncStyle()
 			style := currentScoutStyle()
 			body, err := fetchTileFn(k.z, k.x, k.y)
 			ms := time.Since(started).Milliseconds()
@@ -647,7 +724,10 @@ func (a *mapAtlas) loop() {
 				a.markBad(k)
 				continue
 			}
-			a.store(k, g, style)
+			if !a.store(k, g, style) {
+				mapLog("z%d %d,%d dropped, style %s", k.z, k.x, k.y, style)
+				continue
+			}
 			mapLog("z%d %d,%d ready in %dms", k.z, k.x, k.y, ms)
 		}
 	}
@@ -757,19 +837,56 @@ func (a *mapAtlas) drop() {
 	style := currentScoutStyle()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.resetLocked(style)
+}
+
+// syncStyle points the cache at the style the drive loaded. Tiles fetched
+// for another style were discarded, and the fetcher then asked for the same
+// square again.
+func (a *mapAtlas) syncStyle() {
+	if a == nil {
+		return
+	}
+	style := currentScoutStyle()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.style == style {
+		return
+	}
+	a.resetLocked(style)
+}
+
+func (a *mapAtlas) resetLocked(style string) {
 	a.geoms = map[tileKey]*mapGeom{}
 	a.order = nil
+	a.pics = map[tileKey]*tilePic{}
+	a.picOrder = nil
 	a.bad = map[tileKey]time.Time{}
 	a.style = style
+	a.down = false
 	a.gen++
 }
 
-func (a *mapAtlas) store(k tileKey, g mapGeom, style string) {
+func (a *mapAtlas) store(k tileKey, g mapGeom, style string) bool {
+	a.mu.Lock()
+	if a.style != "" && style != a.style {
+		if a.bad == nil {
+			a.bad = map[tileKey]time.Time{}
+		}
+		a.bad[k] = time.Now()
+		a.mu.Unlock()
+		return false
+	}
+	a.mu.Unlock()
+	img := rasterizeGeom(&g, tileRasterPx)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.style != "" && style != a.style {
-		delete(a.bad, k)
-		return
+		if a.bad == nil {
+			a.bad = map[tileKey]time.Time{}
+		}
+		a.bad[k] = time.Now()
+		return false
 	}
 	if a.geoms == nil {
 		a.geoms = map[tileKey]*mapGeom{}
@@ -783,6 +900,7 @@ func (a *mapAtlas) store(k tileKey, g mapGeom, style string) {
 	if k.z > a.maxOK {
 		a.maxOK = k.z
 	}
+	a.putPic(k, img)
 	a.gen++
 	for len(a.geoms) > 160 && len(a.order) > 0 {
 		old := a.order[0]
@@ -792,5 +910,29 @@ func (a *mapAtlas) store(k tileKey, g mapGeom, style string) {
 			break
 		}
 		delete(a.geoms, old)
+		delete(a.pics, old)
+	}
+	return true
+}
+
+func (a *mapAtlas) putPic(k tileKey, img *image.RGBA) {
+	if a.pics == nil {
+		a.pics = map[tileKey]*tilePic{}
+	}
+	if _, ok := a.pics[k]; !ok {
+		a.picOrder = append(a.picOrder, k)
+	}
+	a.pics[k] = &tilePic{img: img}
+	for len(a.pics) > tilePicCap && len(a.picOrder) > 0 {
+		old := a.picOrder[0]
+		a.picOrder = a.picOrder[1:]
+		if _, ok := a.pics[old]; !ok {
+			continue
+		}
+		if old == k {
+			a.picOrder = append(a.picOrder, old)
+			break
+		}
+		delete(a.pics, old)
 	}
 }

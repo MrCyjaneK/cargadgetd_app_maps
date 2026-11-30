@@ -3,50 +3,41 @@ package main
 import (
 	"fmt"
 	"image"
-	"image/color"
 	"math"
 	"sort"
 	"time"
 )
 
-// The vector picture is painted into a north-up plate, at most plateMaxPx
-// on a side, and each video frame only samples that image. Pan, heading,
-// zoom, and tilt are the sample transform, so they move on the frame clock.
-// The plate is rebuilt when the view walks off it, the tile set changes,
-// or a closer zoom would stretch it soft.
+// The vector picture is a set of tile bitmaps, each painted once. A frame
+// samples those bitmaps, so pan, heading, zoom, and tilt stay on the frame
+// clock. The plate is rebuilt when the view walks off its tiles or a new
+// tile arrives. A heading, a pitch, or a zoom fraction does not rebuild it.
 
-const (
-	plateMaxPx   = 4096
-	plateTileCap = 80
-)
+const plateTileCap = 80
 
 type mapPlate struct {
-	img       *image.RGBA
-	z         int
-	originX   float64
-	originY   float64
-	scale     float64 // plate pixels per world pixel at z
-	builtZoom float64
-	capped    bool
-	gen       int
-	stamp     string
+	// slots holds one bitmap per tile this plate knows about. A present nil
+	// is a decoded-empty square and glitches. A missing key is looked up
+	// through its parents.
+	slots  map[tileKey]*image.RGBA
+	z      int
+	scale  float64 // tile bitmap pixels per world pixel
+	capped bool
+	built  bool
+	gen    int
+	stamp  string
 }
 
-// covers reports whether sampling cam into this plate still shows the
-// screen without walking off the image or stretching it soft.
+// covers reports whether every corner of the screen lands on a tile this
+// plate already has. Zooming in and turning stay covered while the ground
+// under the screen is still in those tiles.
 func (p *mapPlate) covers(cam mapCam, w, h int) bool {
-	if p == nil || p.img == nil || !cam.has || w < 1 || h < 1 {
+	if p == nil || !p.built || !cam.has || w < 1 || h < 1 {
 		return false
 	}
 	if p.z != cam.sampleZoom() || p.gen != liveAtlas.generation() {
 		return false
 	}
-	screen := math.Pow(2, cam.zoom-float64(p.z))
-	if !p.capped && screen > p.scale*0.75 {
-		return false
-	}
-	pw := p.img.Bounds().Dx()
-	ph := p.img.Bounds().Dy()
 	inset := 4
 	corners := [4][2]int{{inset, inset}, {w - 1 - inset, inset}, {inset, h - 1 - inset}, {w - 1 - inset, h - 1 - inset}}
 	for _, c := range corners {
@@ -58,9 +49,7 @@ func (p *mapPlate) covers(cam mapCam, w, h int) bool {
 			sy = 0
 		}
 		wx, wy := cam.screenWorld(sx, sy, w, h, p.z)
-		px := (wx - p.originX) * p.scale
-		py := (wy - p.originY) * p.scale
-		if px < 2 || py < 2 || px >= float64(pw)-2 || py >= float64(ph)-2 {
+		if _, _, _, _, ok := p.locate(wx, wy); !ok {
 			return false
 		}
 	}
@@ -71,14 +60,11 @@ func plateStamp(cam mapCam, w, h int) string {
 	z := cam.sampleZoom()
 	cx, cy := worldPx(cam.lat, cam.lon, z)
 	cell := float64(tilePx) / 4
-	return fmt.Sprintf("osm|%s|%d|%d|%d|%d|%d|%d|%dx%d|%d",
+	return fmt.Sprintf("osm|%s|%d|%d|%d|%dx%d|%d",
 		currentScoutStyle(),
 		z,
 		int(math.Floor(cx/cell)),
 		int(math.Floor(cy/cell)),
-		int(math.Floor(cam.zoom*2)),
-		int(normDeg(cam.heading)/10),
-		int(cam.pitch*10),
 		w, h,
 		liveAtlas.generation(),
 	)
@@ -191,63 +177,48 @@ func plateTiles(cam mapCam, w, h int) (z int, keys []tileKey, minX, minY, maxX, 
 	return z, keys, minX, minY, maxX, maxY
 }
 
-// renderPlate paints keys into a world-locked image. A tile with no geometry,
-// including one that decoded empty, is left transparent so the sampler can
-// glitch that square alone.
+// renderPlate collects the tile bitmaps under the view. A tile with no
+// geometry, including one that decoded empty, is a nil slot so the sampler
+// can glitch that square alone. Heading and pitch are not baked in.
 func renderPlate(cam mapCam, w, h int, geoms map[tileKey]*mapGeom) *mapPlate {
-	z, keys, minX, minY, maxX, maxY := plateTiles(cam, w, h)
-	if len(keys) == 0 || maxX <= minX || maxY <= minY {
+	z, keys, _, _, _, _ := plateTiles(cam, w, h)
+	if len(keys) == 0 {
 		return nil
 	}
-	screen := math.Pow(2, cam.zoom-float64(z))
-	if screen < 1e-6 {
-		screen = 1
-	}
-	worldW := maxX - minX
-	worldH := maxY - minY
-	scale := screen * 2
-	capped := false
-	if worldW*scale > plateMaxPx {
-		scale = plateMaxPx / worldW
-		capped = true
-	}
-	if worldH*scale > plateMaxPx {
-		if s := plateMaxPx / worldH; s < scale {
-			scale = s
-			capped = true
-		}
-	}
-	pw := int(math.Ceil(worldW * scale))
-	ph := int(math.Ceil(worldH * scale))
-	if pw < 1 {
-		pw = 1
-	}
-	if ph < 1 {
-		ph = 1
-	}
-	if pw > plateMaxPx {
-		pw = plateMaxPx
-	}
-	if ph > plateMaxPx {
-		ph = plateMaxPx
-	}
-	dst := image.NewRGBA(image.Rect(0, 0, pw, ph))
-	fillRect(dst, dst.Bounds(), colLand)
 	p := &mapPlate{
-		img: dst, z: z, originX: minX, originY: minY, scale: scale,
-		builtZoom: cam.zoom, capped: capped, gen: liveAtlas.generation(),
+		slots: map[tileKey]*image.RGBA{},
+		z:     z,
+		scale: float64(tileRasterPx) / float64(tilePx),
+		built: true,
+		gen:   liveAtlas.generation(),
 	}
-	xf := screenXF{z: z, cx: minX, cy: minY, scale: scale, cos: 1}
 	for _, k := range tilesToPaint(keys, geoms) {
-		paintGeom(dst, xf, k, geoms[k])
+		p.slots[k] = tileBitmap(k, geoms[k])
 	}
 	for _, k := range keys {
 		if plateCovered(k, geoms) {
 			continue
 		}
-		fillRect(dst, plateTileRect(p, k), color.NRGBA{})
+		if _, ok := p.slots[k]; ok {
+			continue
+		}
+		p.slots[k] = nil
 	}
 	return p
+}
+
+// tileBitmap is the cached raster, or a fresh one when this plate was built
+// from geometry the atlas has not painted yet.
+func tileBitmap(k tileKey, g *mapGeom) *image.RGBA {
+	if g == nil || g.blank() {
+		return nil
+	}
+	if img, ok := liveAtlas.picture(k); ok && img != nil {
+		return img
+	}
+	img := rasterizeGeom(g, tileRasterPx)
+	liveAtlas.rememberPic(k, img)
+	return img
 }
 
 // plateCovered is false when this square should glitch: the tile itself
@@ -267,21 +238,9 @@ func plateCovered(k tileKey, geoms map[tileKey]*mapGeom) bool {
 	return false
 }
 
-func plateTileRect(p *mapPlate, k tileKey) image.Rectangle {
-	if p == nil {
-		return image.Rectangle{}
-	}
-	mul := math.Pow(2, float64(p.z-k.z))
-	x0 := (float64(k.x)*tilePx*mul - p.originX) * p.scale
-	y0 := (float64(k.y)*tilePx*mul - p.originY) * p.scale
-	x1 := (float64(k.x+1)*tilePx*mul - p.originX) * p.scale
-	y1 := (float64(k.y+1)*tilePx*mul - p.originY) * p.scale
-	return image.Rect(int(math.Floor(x0)), int(math.Floor(y0)), int(math.Ceil(x1)), int(math.Ceil(y1)))
-}
-
-// samplePlate copies the plate through the live camera. Opaque plate pixels
-// are the map. Anything else — a blank tile, or a view that has left the
-// plate — is a glitch pixel, so a missing square does not stay black.
+// samplePlate copies the tile bitmaps through the live camera. Opaque tile
+// pixels are the map. Anything else — a blank tile, or a view that has left
+// the plate — is a glitch pixel, so a missing square does not stay black.
 func samplePlate(dst *image.RGBA, p *mapPlate, cam mapCam, now time.Time) {
 	if dst == nil {
 		return
@@ -291,7 +250,7 @@ func samplePlate(dst *image.RGBA, p *mapPlate, cam mapCam, now time.Time) {
 	if w < 1 || h < 1 {
 		return
 	}
-	if p == nil || p.img == nil || !cam.has {
+	if p == nil || !p.built || !cam.has {
 		paintGlitchField(dst, now)
 		return
 	}
@@ -304,79 +263,99 @@ func samplePlate(dst *image.RGBA, p *mapPlate, cam mapCam, now time.Time) {
 	}
 	inv := 1 / screen
 	sin, cos := math.Sincos(cam.heading * math.Pi / 180)
+	flat := cam.pitch < 1e-4
 	dwx := cos * inv
 	dwy := sin * inv
-	ps := p.scale
-	dpx := dwx * ps
-	dpy := dwy * ps
-	flat := cam.pitch < 1e-4
 	rx0 := -float64(w) / 2
 	ry0 := -float64(h) * camAnchor
-	wx := cx + (rx0*cos-ry0*sin)*inv
-	wy := cy + (rx0*sin+ry0*cos)*inv
-	px0 := (wx - p.originX) * ps
-	py0 := (wy - p.originY) * ps
-	rowDx := -sin * inv * ps
-	rowDy := cos * inv * ps
+	wx0 := cx + (rx0*cos-ry0*sin)*inv
+	wy0 := cy + (rx0*sin+ry0*cos)*inv
+	rowDx := -sin * inv
+	rowDy := cos * inv
 
-	pp := p.img.Pix
-	pw := p.img.Bounds().Dx()
-	ph := p.img.Bounds().Dy()
-	pstride := p.img.Stride
 	for sy := 0; sy < h; sy++ {
-		px, py := px0, py0
+		wx, wy := wx0, wy0
+		stepX, stepY := dwx, dwy
 		if !flat {
 			ry, xMul := rowMap(float64(sy), float64(h), cam.pitch)
 			rx := -float64(w) / 2 * xMul
-			step := xMul * inv * ps
-			dpx = cos * step
-			dpy = sin * step
+			step := xMul * inv
+			stepX = cos * step
+			stepY = sin * step
 			wx = cx + (rx*cos-ry*sin)*inv
 			wy = cy + (rx*sin+ry*cos)*inv
-			px = (wx - p.originX) * ps
-			py = (wy - p.originY) * ps
 		}
 		row := dst.Pix[dst.PixOffset(b.Min.X, b.Min.Y+sy):]
 		for sx := 0; sx < w; sx++ {
 			o := sx * 4
-			if !flat {
-				if r, g, b, ok := plateBilinear(pp, pstride, pw, ph, px, py); ok {
-					row[o] = r
-					row[o+1] = g
-					row[o+2] = b
-					row[o+3] = 255
-					px += dpx
-					py += dpy
-					continue
-				}
+			if r, g, b, ok := p.sampleWorld(wx, wy, !flat); ok {
+				row[o] = r
+				row[o+1] = g
+				row[o+2] = b
+				row[o+3] = 255
+			} else {
+				c := glitchAt(sx, sy, w, tick)
+				row[o] = c.R
+				row[o+1] = c.G
+				row[o+2] = c.B
+				row[o+3] = 255
 			}
-			ix := floorPx(px)
-			iy := floorPx(py)
-			if ix >= 0 && iy >= 0 && ix < pw && iy < ph {
-				i := iy*pstride + ix*4
-				if pp[i+3] != 0 {
-					row[o] = pp[i]
-					row[o+1] = pp[i+1]
-					row[o+2] = pp[i+2]
-					row[o+3] = 255
-					px += dpx
-					py += dpy
-					continue
-				}
-			}
-			c := glitchAt(sx, sy, w, tick)
-			row[o] = c.R
-			row[o+1] = c.G
-			row[o+2] = c.B
-			row[o+3] = 255
-			px += dpx
-			py += dpy
+			wx += stepX
+			wy += stepY
 		}
 		if flat {
-			px0 += rowDx
-			py0 += rowDy
+			wx0 += rowDx
+			wy0 += rowDy
 		}
 	}
+}
+
+// sampleWorld reads the tile bitmap under a world pixel. smooth blends the
+// four neighbours when the camera is pitched. A nil tile is a glitch.
+func (p *mapPlate) sampleWorld(wx, wy float64, smooth bool) (byte, byte, byte, bool) {
+	img, span, originX, originY, ok := p.locate(wx, wy)
+	if !ok || img == nil {
+		return 0, 0, 0, false
+	}
+	fx := (wx - originX) / span * float64(img.Bounds().Dx())
+	fy := (wy - originY) / span * float64(img.Bounds().Dy())
+	if smooth {
+		if r, g, b, ok := plateBilinear(img.Pix, img.Stride, img.Bounds().Dx(), img.Bounds().Dy(), fx, fy); ok {
+			return r, g, b, true
+		}
+	}
+	ix, iy := floorPx(fx), floorPx(fy)
+	if ix < 0 || iy < 0 || ix >= img.Bounds().Dx() || iy >= img.Bounds().Dy() {
+		return 0, 0, 0, false
+	}
+	i := iy*img.Stride + ix*4
+	if img.Pix[i+3] == 0 {
+		return 0, 0, 0, false
+	}
+	return img.Pix[i], img.Pix[i+1], img.Pix[i+2], true
+}
+
+func (p *mapPlate) locate(wx, wy float64) (img *image.RGBA, span, originX, originY float64, ok bool) {
+	if p == nil || !p.built {
+		return nil, 0, 0, 0, false
+	}
+	tx := floorPx(wx / tilePx)
+	ty := floorPx(wy / tilePx)
+	if tx < 0 || ty < 0 {
+		return nil, 0, 0, 0, false
+	}
+	z := p.z
+	for step := 0; step <= 6 && z-step >= 2; step++ {
+		pk := tileKey{z: z - step, x: tx >> step, y: ty >> step}
+		img, known := p.slots[pk]
+		if !known {
+			continue
+		}
+		mul := math.Pow(2, float64(step))
+		span = float64(tilePx) * mul
+		return img, span, float64(pk.x) * span, float64(pk.y) * span, true
+	}
+	return nil, 0, 0, 0, false
 }
 
 // plateBilinear blends the four plate pixels around x, y. A transparent

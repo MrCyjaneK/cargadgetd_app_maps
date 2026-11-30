@@ -84,6 +84,7 @@ type drive struct {
 func newDrive() *drive {
 	style := loadStyle()
 	setScoutStyle(style)
+	liveAtlas.syncStyle()
 	return &drive{
 		mapKind:  normalizeMap(loadMap()),
 		mapStyle: style,

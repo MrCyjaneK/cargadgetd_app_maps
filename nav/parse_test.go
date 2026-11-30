@@ -119,7 +119,7 @@ func TestPollError(t *testing.T) {
 }
 
 func TestParseRoute(t *testing.T) {
-	pts := parseRoute("(<[50.25, 19.04, 50.30, 19.10, 48.14, 11.57]>,)")
+	pts := parseRoute("(<[10.5, -20.25, 10.6, -20.1, 48.14, 11.57]>,)")
 	if len(pts) != 3 || pts[2].Lat != 48.14 || pts[2].Lon != 11.57 {
 		t.Fatalf("%+v", pts)
 	}

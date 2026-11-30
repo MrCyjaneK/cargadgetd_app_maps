@@ -106,7 +106,7 @@ func (p *mapPlate) SetStamp(s string) {
 	}
 }
 
-func (p *mapPlate) Ready() bool { return p != nil && p.img != nil }
+func (p *mapPlate) Ready() bool { return p != nil && p.built }
 
 func (p *mapPlate) Sample(dst *image.RGBA, cam render.Cam, now time.Time) {
 	samplePlate(dst, p, mapCamOf(cam), now)

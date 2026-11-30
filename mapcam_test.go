@@ -77,17 +77,17 @@ func TestZoomMissStopsOnTheAvailableZoom(t *testing.T) {
 	if !c.missOn || c.zoom != 6 {
 		t.Fatalf("nearby zoom %v on %v", c.zoom, c.missOn)
 	}
-	c.lat, c.lon = 50.2, 19.0
+	c.lat, c.lon = 0, 0
 	c.zoom = 12
 	c.holdZoomMiss()
 	if c.missOn || c.zoom != 12 {
-		t.Fatalf("home zoom %v on %v", c.zoom, c.missOn)
+		t.Fatalf("far zoom %v on %v", c.zoom, c.missOn)
 	}
 }
 
-func TestKatowiceTile(t *testing.T) {
-	x, y := tileXY(50.2476, 19.0403, 14)
-	if x != 9058 || y != 5538 {
+func TestTileIndex(t *testing.T) {
+	x, y := tileXY(10.5, -20.25, 14)
+	if x != 7270 || y != 7711 {
 		t.Fatalf("tile %d %d", x, y)
 	}
 }
@@ -95,7 +95,7 @@ func TestKatowiceTile(t *testing.T) {
 func TestHeadingDoesNotSnapNinety(t *testing.T) {
 	var c mapCam
 	t0 := time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC)
-	fix := loc{HasPos: true, Lat: 50.25, Lon: 19.04, HasSpeed: true, Kmh: 40, HasCourse: true}
+	fix := loc{HasPos: true, Lat: 10.5, Lon: -20.25, HasSpeed: true, Kmh: 40, HasCourse: true}
 	c.step(t0, fix)
 	if c.heading != 0 {
 		t.Fatalf("start %v", c.heading)
@@ -166,7 +166,7 @@ func TestHeadingHoldsThroughACrawl(t *testing.T) {
 }
 
 func TestPitchZeroMatchesFlat(t *testing.T) {
-	cam := mapCam{lat: 50.25, lon: 19.04, zoom: 16, has: true, heading: 20}
+	cam := mapCam{lat: 10.5, lon: -20.25, zoom: 16, has: true, heading: 20}
 	w, h, z := 80, 100, 16
 	cx, cy := worldPx(cam.lat, cam.lon, z)
 	scale := math.Pow(2, cam.zoom-float64(z))
@@ -213,7 +213,7 @@ func TestTiltIsPureMapsPitch(t *testing.T) {
 }
 
 func TestPitchReachesFurtherAhead(t *testing.T) {
-	base := mapCam{lat: 50.25, lon: 19.04, zoom: 16, has: true}
+	base := mapCam{lat: 10.5, lon: -20.25, zoom: 16, has: true}
 	w, h, z := 80, 100, 16
 	_, carY := worldPx(base.lat, base.lon, z)
 	sy := 8

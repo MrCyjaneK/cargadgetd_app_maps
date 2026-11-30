@@ -21,7 +21,7 @@ func TestMapLibreSettingShowsNothing(t *testing.T) {
 	sh.mu.Lock()
 	sh.mapKind = mapOSM
 	sh.w, sh.h = 80, 60
-	sh.cam = mapCam{lat: 50.25, lon: 19.04, zoom: 15, heading: 20, pitch: 0.4, has: true}
+	sh.cam = mapCam{lat: 10.5, lon: -20.25, zoom: 15, heading: 20, pitch: 0.4, has: true}
 	sh.mu.Unlock()
 
 	now := time.Unix(0, 0)
@@ -73,7 +73,7 @@ func TestMapLibreNotReadyKeepsAsking(t *testing.T) {
 	sh.mu.Lock()
 	sh.mapKind = mapOSM
 	sh.w, sh.h = 80, 60
-	sh.cam = mapCam{lat: 50.25, lon: 19.04, zoom: 15, has: true}
+	sh.cam = mapCam{lat: 10.5, lon: -20.25, zoom: 15, has: true}
 	sh.mu.Unlock()
 	sh.stepMap(time.Unix(0, 0))
 	deadline := time.Now().Add(300 * time.Millisecond)
@@ -109,7 +109,7 @@ func TestMapLibreImageIsCopied(t *testing.T) {
 	sh.mu.Lock()
 	sh.mapKind = mapOSM
 	sh.w, sh.h = 80, 60
-	sh.cam = mapCam{lat: 50.25, lon: 19.04, zoom: 15, heading: 20, pitch: 0.4, has: true}
+	sh.cam = mapCam{lat: 10.5, lon: -20.25, zoom: 15, heading: 20, pitch: 0.4, has: true}
 	sh.mu.Unlock()
 
 	now := time.Unix(0, 0)

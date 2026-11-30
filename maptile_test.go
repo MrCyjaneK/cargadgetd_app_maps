@@ -125,7 +125,7 @@ func TestLoadGlitchIsQuieterThanTheDownField(t *testing.T) {
 }
 
 func TestArrowSitsBelowCenter(t *testing.T) {
-	cam := mapCam{lat: 50.25, lon: 19.04, zoom: 16, has: true, heading: 10}
+	cam := mapCam{lat: 10.5, lon: -20.25, zoom: 16, has: true, heading: 10}
 	h := 60
 	img := renderMap(mapOSM, cam, 80, h, time.Unix(0, 0))
 	cy := int(float64(h) * camAnchor)
@@ -140,7 +140,7 @@ func TestArrowSitsBelowCenter(t *testing.T) {
 
 func TestVectorPaintKeepsFineBuilding(t *testing.T) {
 	// Eight units of a 4096 tile is half a pixel in the old 256 bitmap.
-	const z, x, y = 14, 9058, 5538
+	const z, x, y = 14, 7270, 7711
 	half := float32(8) / 4096
 	g := mapGeom{}
 	g.addPoly(kindBuilding, [][]pt2{{{
@@ -198,7 +198,7 @@ func TestMapPaintsOffTheDraw(t *testing.T) {
 	sh := newDrive()
 	sh.engine = newMapEngine(rendererVector)
 	defer sh.stopMap()
-	cam := mapCam{lat: 50.25, lon: 19.04, zoom: 14, has: true}
+	cam := mapCam{lat: 10.5, lon: -20.25, zoom: 14, has: true}
 	_, keys, _, _, _, _ := plateTiles(cam, 80, 60)
 	if len(keys) == 0 {
 		t.Fatal("no tiles")
@@ -231,7 +231,7 @@ func TestMapPaintsOffTheDraw(t *testing.T) {
 }
 
 func TestTiltKeepsPlateScale(t *testing.T) {
-	cam := mapCam{lat: 50.25, lon: 19.04, zoom: 16, has: true, heading: 15}
+	cam := mapCam{lat: 10.5, lon: -20.25, zoom: 16, has: true, heading: 15}
 	flat := renderPlate(cam, 800, 480, map[tileKey]*mapGeom{})
 	cam.pitch = 1
 	tilted := renderPlate(cam, 800, 480, map[tileKey]*mapGeom{})
@@ -407,5 +407,133 @@ func TestEmptyTileFailureIsGlitchSignal(t *testing.T) {
 	_, fail := a.prepare([]tileKey{{z: 14, x: 1, y: 2}})
 	if !fail {
 		t.Fatal("expected empty failure")
+	}
+}
+
+func TestGroundCoverIsNotAPark(t *testing.T) {
+	for _, class := range []string{"grass", "farmland", "sand"} {
+		kind, _ := classOf("landcover", map[string]interface{}{"class": class})
+		if kind != kindSkip {
+			t.Fatalf("%s painted as %d", class, kind)
+		}
+	}
+	if kind, _ := classOf("landcover", map[string]interface{}{"class": "wood"}); kind != kindPark {
+		t.Fatal("wood")
+	}
+	if kind, _ := classOf("landuse", map[string]interface{}{"class": "pitch"}); kind != kindPark {
+		t.Fatal("pitch")
+	}
+	if kind, _ := classOf("park", map[string]interface{}{"class": "grass"}); kind != kindPark {
+		t.Fatal("park layer")
+	}
+}
+
+func TestSampleZoomStopsAtScoutTiles(t *testing.T) {
+	prev := liveAtlas
+	liveAtlas = newAtlas()
+	t.Cleanup(func() { liveAtlas = prev })
+	cam := mapCam{zoom: 16.8, has: true}
+	if cam.sampleZoom() != scoutTileMax {
+		t.Fatalf("zoom %d", cam.sampleZoom())
+	}
+	liveAtlas.markMiss(tileKey{z: scoutTileMax, x: 1, y: 1}, 418)
+	if cam.sampleZoom() != scoutTileMax-1 {
+		t.Fatalf("after 418 %d", cam.sampleZoom())
+	}
+}
+
+func TestPlateStampIgnoresCameraMotion(t *testing.T) {
+	prev := liveAtlas
+	liveAtlas = newAtlas()
+	t.Cleanup(func() { liveAtlas = prev })
+	cam := mapCam{lat: 52.23, lon: 21.01, zoom: 16.8, has: true}
+	stamp := plateStamp(cam, 800, 480)
+	cam.heading = 40
+	cam.pitch = 1
+	cam.zoom = 16.2
+	if plateStamp(cam, 800, 480) != stamp {
+		t.Fatal("heading, pitch, or zoom fraction changed the plate stamp")
+	}
+}
+
+func TestCachedTileSamplesWhileTheCameraMoves(t *testing.T) {
+	prev := liveAtlas
+	liveAtlas = newAtlas()
+	t.Cleanup(func() { liveAtlas = prev })
+	const z, x, y = 14, 100, 80
+	g := mapGeom{}
+	g.addPoly(kindWater, [][]pt2{{{0, 0}, {1, 0}, {1, 1}, {0, 1}, {0, 0}}})
+	k := tileKey{z: z, x: x, y: y}
+	liveAtlas.store(k, g, styleOSMBright)
+	img, ok := liveAtlas.picture(k)
+	if !ok || img == nil || img.Bounds().Dx() != tileRasterPx || img.Bounds().Dy() != tileRasterPx {
+		t.Fatalf("cache %v %v", ok, img)
+	}
+	if c := img.RGBAAt(tileRasterPx/2, tileRasterPx/2); c.R != colWater.R || c.G != colWater.G || c.B != colWater.B {
+		t.Fatalf("cached pixel %+v", c)
+	}
+	lat, lon := latLonAtTile(z, float64(x)+0.5, float64(y)+0.5)
+	cam := mapCam{lat: lat, lon: lon, zoom: 16.4, heading: 35, has: true}
+	plate := renderPlate(cam, 180, 120, map[tileKey]*mapGeom{k: &g})
+	turned := cam
+	turned.heading = 15
+	if plate == nil || !plate.covers(turned, 180, 120) {
+		t.Fatal("a turn left the cached tile")
+	}
+	moved := cam
+	moved.heading = 70
+	moved.pitch = 1
+	moved.zoom = 16.9
+	if plateStamp(moved, 180, 120) != plateStamp(cam, 180, 120) {
+		t.Fatal("motion asked for another raster")
+	}
+	dst := sampleOf(plate, moved, 180, 120)
+	c := dst.RGBAAt(90, anchorRow(120))
+	if c.R != colWater.R || c.G != colWater.G || c.B != colWater.B {
+		t.Fatalf("sample %+v", c)
+	}
+}
+
+func TestTilePictureLRUDropsTheOldest(t *testing.T) {
+	a := newAtlas()
+	g := mapGeom{}
+	g.addPoly(kindBuilding, [][]pt2{{{0.4, 0.4}, {0.6, 0.4}, {0.6, 0.6}, {0.4, 0.6}, {0.4, 0.4}}})
+	first := tileKey{z: 14, x: 0, y: 3}
+	for i := 0; i < tilePicCap+1; i++ {
+		a.store(tileKey{z: 14, x: i, y: 3}, g, styleOSMBright)
+	}
+	if _, ok := a.picture(first); ok {
+		t.Fatal("oldest picture stayed cached")
+	}
+	if _, ok := a.picture(tileKey{z: 14, x: tilePicCap, y: 3}); !ok {
+		t.Fatal("newest picture missing")
+	}
+	got, fail := a.prepare([]tileKey{first})
+	if fail || got[first] == nil {
+		t.Fatal("evicting a picture dropped the geometry")
+	}
+}
+
+func TestAtlasKeepsTilesForTheLoadedStyle(t *testing.T) {
+	prev := liveAtlas
+	liveAtlas = newAtlas()
+	t.Cleanup(func() {
+		setScoutStyle(styleOSMBright)
+		liveAtlas = prev
+	})
+	g := mapGeom{}
+	g.addPoly(kindWater, [][]pt2{{{0.4, 0.4}, {0.6, 0.4}, {0.6, 0.6}, {0.4, 0.6}, {0.4, 0.4}}})
+	k := tileKey{z: 14, x: 7270, y: 7712}
+	if liveAtlas.store(k, g, "mc-car") {
+		t.Fatal("an OSM Bright cache kept a Midnight Commander tile")
+	}
+	setScoutStyle("mc-car")
+	liveAtlas.syncStyle()
+	if !liveAtlas.store(k, g, "mc-car") {
+		t.Fatal("the loaded style was still rejected")
+	}
+	got, fail := liveAtlas.prepare([]tileKey{k})
+	if fail || got[k] == nil || got[k].blank() {
+		t.Fatal("the tile was fetched and dropped")
 	}
 }

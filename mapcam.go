@@ -430,10 +430,17 @@ func tileZoom(z float64) int {
 	return zi
 }
 
+// scoutTileMax is the deepest zoom OSM Scout's OpenMapTiles style serves.
+// A closer camera is a scale on top of these tiles, not a higher z.
+const scoutTileMax = 14
+
 // sampleZoom is the tile level to fetch and draw. It will not go past the
-// deepest zoom Scout has actually served.
+// style maximum, nor past the deepest zoom Scout has actually served.
 func (c mapCam) sampleZoom() int {
 	z := tileZoom(c.zoom)
+	if z > scoutTileMax {
+		z = scoutTileMax
+	}
 	if cap, ok := liveAtlas.zoomCap(); ok && z > cap {
 		return cap
 	}

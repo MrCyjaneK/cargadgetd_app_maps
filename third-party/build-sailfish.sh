@@ -36,6 +36,9 @@ for need in "$ffi/CMakeLists.txt" "$zlib/CMakeLists.txt" "$uv/CMakeLists.txt" "$
 done
 
 if [ -d "$ffi/patches/maplibre-native" ]; then
+	git -C "$mln" reset --hard HEAD || true
+	git -C "$mln" clean -fd || true
+	git -C "$mln" submodule foreach --quiet --recursive '(git reset --hard HEAD && git clean -fd) || true' || true
 	for patch in "$ffi/patches/maplibre-native"/*.patch; do
 		[ -f "$patch" ] || continue
 		echo "maps: apply $(basename "$patch")"

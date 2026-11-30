@@ -11,10 +11,12 @@ typedef struct cg_ml_job {
 	char style[48];
 } cg_ml_job;
 
-/* 0: *rgba is a straight tightly packed image the caller frees.
-   1: style or tiles are still loading.
+/* 0: a still is ready. *w and *h are its size. When dst is not null and
+      dst_n covers w*h*4, the still is copied into dst. A null dst only
+      reports the size. The caller does not free anything.
+   1: style or tiles are still loading, or dst is too small.
    2: EGL or the library cannot draw. */
-int cg_ml_render(const cg_ml_job *job, uint8_t **rgba, int *w, int *h);
+int cg_ml_render(const cg_ml_job *job, uint8_t *dst, int dst_n, int *w, int *h);
 /* Zoom of the pixels last returned. Lower than the request when Scout
    had no tiles at the asked zoom. */
 double cg_ml_drawn_zoom(void);

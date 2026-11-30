@@ -64,17 +64,19 @@ func renderNative(job render.Job) Still {
 		h:       C.int(job.H),
 	}
 	putCStyle(&cjob, job.Style)
-	var rgba *C.uint8_t
 	var w, h C.int
-	switch C.cg_ml_render(&cjob, &rgba, &w, &h) {
+	switch C.cg_ml_render(&cjob, nil, 0, &w, &h) {
 	case 0:
-		if rgba == nil {
+		if w < 1 || h < 1 {
 			return Still{}
 		}
-		defer C.free(unsafe.Pointer(rgba))
 		img := image.NewRGBA(image.Rect(0, 0, int(w), int(h)))
-		n := int(w) * int(h) * 4
-		copy(img.Pix, C.GoBytes(unsafe.Pointer(rgba), C.int(n)))
+		if C.cg_ml_render(&cjob, (*C.uint8_t)(unsafe.Pointer(&img.Pix[0])), C.int(len(img.Pix)), &w, &h) != 0 {
+			return Still{}
+		}
+		if int(w) != img.Bounds().Dx() || int(h) != img.Bounds().Dy() {
+			return Still{}
+		}
 		drawn := float64(C.cg_ml_drawn_zoom())
 		still := Still{Img: img, Ready: true}
 		if job.Cam.Zoom-drawn > 0.05 {

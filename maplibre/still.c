@@ -87,6 +87,25 @@ static int cg_same(const cg_ml_job *a, const cg_ml_job *b) {
 }
 
 static void cg_copy_straight(uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t h, uint32_t stride) {
+	size_t n = (size_t)w * h;
+	if (stride == w * 4) {
+		memcpy(dst, src, n * 4);
+		for (size_t i = 0; i < n; i++) {
+			uint8_t *px = dst + i * 4;
+			uint32_t a = px[3];
+			if (a == 255) {
+				continue;
+			}
+			if (a == 0) {
+				px[0] = px[1] = px[2] = px[3] = 0;
+				continue;
+			}
+			px[0] = (uint8_t)((px[0] * 255) / a);
+			px[1] = (uint8_t)((px[1] * 255) / a);
+			px[2] = (uint8_t)((px[2] * 255) / a);
+		}
+		return;
+	}
 	for (uint32_t y = 0; y < h; y++) {
 		const uint8_t *row = src + (size_t)y * stride;
 		uint8_t *out = dst + (size_t)y * w * 4;
@@ -549,11 +568,10 @@ static void *cg_main(void *unused) {
 	return NULL;
 }
 
-int cg_ml_render(const cg_ml_job *job, uint8_t **rgba, int *w, int *h) {
-	if (job == NULL || rgba == NULL || w == NULL || h == NULL || job->w <= 0 || job->h <= 0) {
+int cg_ml_render(const cg_ml_job *job, uint8_t *dst, int dst_n, int *w, int *h) {
+	if (job == NULL || w == NULL || h == NULL || job->w <= 0 || job->h <= 0) {
 		return 2;
 	}
-	*rgba = NULL;
 	pthread_mutex_lock(&mu);
 	if (failed) {
 		pthread_mutex_unlock(&mu);
@@ -578,15 +596,17 @@ int cg_ml_render(const cg_ml_job *job, uint8_t **rgba, int *w, int *h) {
 		return 1;
 	}
 	size_t n = (size_t)image_w * (size_t)image_h * 4;
-	uint8_t *copy = malloc(n);
-	if (copy == NULL) {
+	*w = image_w;
+	*h = image_h;
+	if (dst == NULL) {
+		pthread_mutex_unlock(&mu);
+		return 0;
+	}
+	if (dst_n < 0 || (size_t)dst_n < n) {
 		pthread_mutex_unlock(&mu);
 		return 1;
 	}
-	memcpy(copy, image, n);
-	*rgba = copy;
-	*w = image_w;
-	*h = image_h;
+	memcpy(dst, image, n);
 	pthread_mutex_unlock(&mu);
 	return 0;
 }

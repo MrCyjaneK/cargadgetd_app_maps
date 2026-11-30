@@ -58,6 +58,37 @@ func TestMapLibreSettingShowsNothing(t *testing.T) {
 	}
 }
 
+func TestMapLibreHoldsOneStill(t *testing.T) {
+	prev := maplibre.Render
+	maplibre.Render = func(render.Job) maplibre.Still { return maplibre.Still{} }
+	t.Cleanup(func() { maplibre.Render = prev })
+
+	sh := newDrive()
+	defer sh.stopMap()
+	sh.mu.Lock()
+	sh.engine = newMapEngine(rendererMapLibre)
+	sh.mapKind = mapOSM
+	sh.w, sh.h = 80, 60
+	sh.mu.Unlock()
+
+	cam := mapCam{lat: 50, lon: 19, zoom: 15, heading: 10, has: true}
+	sh.postMap(mapOSM, cam, 80, 60, time.Unix(0, 0))
+	sh.mu.Lock()
+	first := sh.mapJob.stamp
+	sh.mu.Unlock()
+	if first == "" {
+		t.Fatal("no still")
+	}
+	cam.heading = 80
+	sh.postMap(mapOSM, cam, 80, 60, time.Unix(0, 0))
+	sh.mu.Lock()
+	got := sh.mapJob.stamp
+	sh.mu.Unlock()
+	if got != first {
+		t.Fatalf("in-flight still replaced: %s -> %s", first, got)
+	}
+}
+
 func TestMapLibreNotReadyKeepsAsking(t *testing.T) {
 	prev := maplibre.Render
 	var calls int

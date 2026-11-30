@@ -20,14 +20,21 @@ func (m *mapsPlugin) draw(dst *image.RGBA) {
 	if dst == nil {
 		return
 	}
+	total := time.Now()
 	b := dst.Bounds()
 	m.d.setSize(b.Dx(), b.Dy())
 	now := time.Now()
+	step := time.Now()
 	m.d.stepMap(now)
+	stepD := time.Since(step)
 	draw.Draw(dst, b, image.NewUniform(colLand), image.Point{}, draw.Src)
+	blit := time.Now()
 	m.d.blitDriveMap(dst, now)
+	blitD := time.Since(blit)
+	chrome := time.Now()
 	m.d.syncChrome()
 	m.d.overlayChrome(dst)
+	m.d.noteDraw(time.Since(total), stepD, blitD, time.Since(chrome))
 }
 
 func (m *mapsPlugin) touch(x, y, action int) {

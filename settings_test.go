@@ -84,4 +84,18 @@ func TestMapsSettingsWritesPluginFile(t *testing.T) {
 	if loadMap() != mapGlitch || loadTilt() != tiltAlways || loadAhead() != 4 {
 		t.Fatalf("new map %s tilt %s ahead %v", loadMap(), loadTilt(), loadAhead())
 	}
+	if mapSettingsSetBool(mapSetDebug, 1) != 0 {
+		t.Fatal(mapSettingsErr)
+	}
+	if mapSettingsGetBool(mapSetDebug) != 1 || !loadDebug() {
+		t.Fatal("debug off")
+	}
+	plug, err = os.ReadFile(filepath.Join(dir, "maps.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(plug), "debug: \"on\"") {
+		t.Fatalf("plugin:\n%s", plug)
+	}
+	t.Cleanup(func() { _ = app.d.setDebug(false) })
 }

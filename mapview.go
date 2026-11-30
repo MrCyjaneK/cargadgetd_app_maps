@@ -296,25 +296,33 @@ func (s *drive) paintLatest(stop <-chan struct{}) bool {
 		built := eng.Prepare(renderJob(job))
 		s.mu.Lock()
 		still := s.mapJob.stamp == job.stamp && s.mapJob.w == job.w && s.mapJob.h == job.h && s.engine == eng
+		published := false
 		if still && built.Ready {
 			eng.Publish(built, job.stamp)
 			s.mapStamp = job.stamp
+			published = true
 			if built.ZoomMiss {
 				s.cam.noteZoomMiss(built.DrawnZoom, job.cam.lat, job.cam.lon)
 			}
 		}
 		s.mu.Unlock()
+		if published {
+			s.notePublished()
+		}
 		if !still {
 			continue
 		}
 		if built.Ready {
 			return true
 		}
-		// Tiles are not in yet. Keep the loading glitch up and try again.
+		retry := 40 * time.Millisecond
+		if eng.ID() == rendererMapLibre {
+			retry = 5 * time.Millisecond
+		}
 		select {
 		case <-stop:
 			return false
-		case <-time.After(40 * time.Millisecond):
+		case <-time.After(retry):
 		}
 	}
 }
@@ -484,17 +492,23 @@ func (s *drive) postMap(kind string, cam mapCam, w, h int, now time.Time) {
 	if style == "" {
 		style = styleOSMBright
 	}
-	stamp := s.eng().JobStamp(renderCam(cam), style, w, h)
+	eng := s.eng()
+	stamp := eng.JobStamp(renderCam(cam), style, w, h)
 	if stamp == "" {
 		return
 	}
 	s.mu.Lock()
+	if eng.ID() == rendererMapLibre && s.mapJob.stamp != "" && s.mapJob.stamp != s.mapStamp && s.mapJob.w == w && s.mapJob.h == h {
+		s.mu.Unlock()
+		return
+	}
 	if s.mapJob.stamp == stamp && s.mapJob.w == w && s.mapJob.h == h {
 		s.mu.Unlock()
 		return
 	}
 	s.mapJob = mapJob{kind: kind, cam: cam, w: w, h: h, now: now, stamp: stamp, style: style}
 	s.mu.Unlock()
+	s.noteAsked()
 	s.kickMap()
 }
 

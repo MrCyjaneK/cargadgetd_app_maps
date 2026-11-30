@@ -120,6 +120,27 @@ func patchAhead(path string, scale float64) error {
 	return cfg.OwnSet("maps", "ahead", strconv.Itoa(int(math.Round(clampAhead(scale)))))
 }
 
+func loadDebug() bool {
+	v, ok := cfg.OwnGet("maps", "debug")
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "on", "true", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func patchDebug(on bool) error {
+	v := "off"
+	if on {
+		v = "on"
+	}
+	return cfg.OwnSet("maps", "debug", v)
+}
+
 func loadNav() string {
 	if v, ok := cfg.OwnGet("maps", "nav"); ok && strings.TrimSpace(v) != "" {
 		return strings.TrimSpace(v)

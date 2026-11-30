@@ -76,6 +76,7 @@ type drive struct {
 
 	navKind   string
 	navSrc    nav.Source
+	dbg       dbgWatch
 	navErr    string
 	glyphFile string
 	glyphImg  *image.RGBA
@@ -85,7 +86,7 @@ func newDrive() *drive {
 	style := loadStyle()
 	setScoutStyle(style)
 	liveAtlas.syncStyle()
-	return &drive{
+	d := &drive{
 		mapKind:  normalizeMap(loadMap()),
 		mapStyle: style,
 		mapTilt:  loadTilt(),
@@ -94,6 +95,8 @@ func newDrive() *drive {
 		navKind:  nav.Normalize(loadNav()),
 		uiScale:  1,
 	}
+	d.applyDebug(loadDebug())
+	return d
 }
 
 func (s *drive) logf(format string, args ...any) {

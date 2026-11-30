@@ -20,6 +20,13 @@ func init() {
 	Render = renderNative
 	releaseSession = func() { C.cg_ml_pause() }
 	projectStill = projectNative
+	SetDebug = func(on bool) {
+		if on {
+			C.cg_ml_debug(1)
+		} else {
+			C.cg_ml_debug(0)
+		}
+	}
 }
 
 func projectNative(pts []render.LatLng) ([]float64, []float64, bool) {

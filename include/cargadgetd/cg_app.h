@@ -21,7 +21,9 @@ extern "C" {
  * are not apps. The helloworld package's id is `hello`.
  *
  *   void        cargadgetd_app_<id>_init(const struct cargadgetd_host *host);
- *   void        cargadgetd_app_<id>_draw(uint32_t *rgba, int w, int h, int stride_bytes);
+ *   void        cargadgetd_app_<id>_draw(uint32_t *rgba, int w, int h, int stride_bytes, int context);
+ *               context is 0 fullscreen, 1 overlay. An old 4-argument export
+ *               still runs; it does not read context.
  *   void        cargadgetd_app_<id>_touch(int x, int y, int action); // 0 up, 1 down, 2 move
  *   void        cargadgetd_app_<id>_pause(void);
  *   void        cargadgetd_app_<id>_resume(void);
@@ -78,9 +80,17 @@ extern "C" {
  * Required: draw. All others optional. name/icon may return NULL.
  */
 
+#define CARGADGETD_ATTENTION_RELEASE   -1
+#define CARGADGETD_ATTENTION_FULLSCREEN 0
+#define CARGADGETD_ATTENTION_OVERLAY    1
+#define CARGADGETD_ATTENTION_PERMANENT  2
+
 struct cargadgetd_host {
 	void (*play)(const int16_t *pcm, int nframes, int channels, int sample_rate);
 	int frame_ms; /* paint + video interval; 0 → 33 */
+	void (*attention)(const char *app_id, int kind); /* 0 fullscreen, 1 overlay, 2 permanent, -1 release */
+	void (*call_audio)(int active, int use_car);
+	int (*car_audio_ok)(void);
 };
 
 #ifdef CARGADGETD_APP_IMPLEMENT_PLAY
@@ -101,6 +111,25 @@ static int cargadgetd_host_frame_ms(const struct cargadgetd_host *h)
 	if (ms < 16)
 		return 16;
 	return ms;
+}
+
+static void cargadgetd_host_attention(const struct cargadgetd_host *h, const char *app_id, int kind)
+{
+	if (h && h->attention)
+		h->attention(app_id, kind);
+}
+
+static void cargadgetd_host_call_audio(const struct cargadgetd_host *h, int active, int use_car)
+{
+	if (h && h->call_audio)
+		h->call_audio(active, use_car);
+}
+
+static int cargadgetd_host_car_audio_ok(const struct cargadgetd_host *h)
+{
+	if (!h || !h->car_audio_ok)
+		return 0;
+	return h->car_audio_ok();
 }
 #endif
 

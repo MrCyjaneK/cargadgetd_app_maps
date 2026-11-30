@@ -8,6 +8,7 @@ const (
 	mapSetRenderer
 	mapSetTilt
 	mapSetAhead
+	mapSetDebug
 	mapSetCount
 )
 
@@ -30,6 +31,8 @@ func mapSettingsLabel(i int) string {
 		return "Map tilt"
 	case mapSetAhead:
 		return "Further while driving"
+	case mapSetDebug:
+		return "Debug"
 	default:
 		return ""
 	}
@@ -37,6 +40,8 @@ func mapSettingsLabel(i int) string {
 
 func mapSettingsType(i int) int {
 	switch i {
+	case mapSetDebug:
+		return 0
 	case mapSetSource, mapSetStyle, mapSetRenderer, mapSetTilt:
 		return 1
 	case mapSetAhead:
@@ -107,6 +112,30 @@ func mapSettingsSetEnum(i int, v string) int {
 		return mapFail("not an enum")
 	}
 	if err != nil {
+		return mapFail(err.Error())
+	}
+	return 0
+}
+
+func mapSettingsGetBool(i int) int {
+	if i != mapSetDebug {
+		return 0
+	}
+	if app.d.debugOn() {
+		return 1
+	}
+	return 0
+}
+
+func mapSettingsSetBool(i, v int) int {
+	mapClearErr()
+	if i != mapSetDebug {
+		return mapFail("not a bool")
+	}
+	if v != 0 && v != 1 {
+		return mapFail("not a bool")
+	}
+	if err := app.d.setDebug(v == 1); err != nil {
 		return mapFail(err.Error())
 	}
 	return 0

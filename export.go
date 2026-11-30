@@ -113,7 +113,9 @@ func cargadgetd_app_maps_settings_enum_values(i C.int) *C.char {
 }
 
 //export cargadgetd_app_maps_settings_get_bool
-func cargadgetd_app_maps_settings_get_bool(i C.int) C.int { return 0 }
+func cargadgetd_app_maps_settings_get_bool(i C.int) C.int {
+	return C.int(mapSettingsGetBool(int(i)))
+}
 
 //export cargadgetd_app_maps_settings_get_enum
 func cargadgetd_app_maps_settings_get_enum(i C.int) *C.char {
@@ -126,7 +128,9 @@ func cargadgetd_app_maps_settings_get_int(i C.int) C.int {
 }
 
 //export cargadgetd_app_maps_settings_set_bool
-func cargadgetd_app_maps_settings_set_bool(i, v C.int) C.int { return 1 }
+func cargadgetd_app_maps_settings_set_bool(i, v C.int) C.int {
+	return C.int(mapSettingsSetBool(int(i), int(v)))
+}
 
 //export cargadgetd_app_maps_settings_set_enum
 func cargadgetd_app_maps_settings_set_enum(i C.int, v *C.char) C.int {

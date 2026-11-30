@@ -43,6 +43,25 @@ func TestRenderNotReadyAsksAgain(t *testing.T) {
 	}
 }
 
+func TestFreshIsAboutOnePixel(t *testing.T) {
+	have := render.Cam{Lat: 50, Lon: 19, Zoom: 18, Heading: 10}
+	moved := have
+	moved.Lat += 0.00002
+	if fresh(have, moved) {
+		t.Fatal("a few meters at z18 stayed on the old still")
+	}
+	tiny := have
+	tiny.Lat += 0.0000002
+	if !fresh(have, tiny) {
+		t.Fatal("a subpixel move asked for a still")
+	}
+	turned := have
+	turned.Heading += 0.3
+	if fresh(have, turned) {
+		t.Fatal("a visible turn stayed on the old still")
+	}
+}
+
 func TestJobStampChangesWithStyle(t *testing.T) {
 	e := New()
 	cam := render.Cam{Lat: 50.2, Lon: 19.1, Zoom: 15, Has: true}

@@ -17,12 +17,6 @@ import (
 	"github.com/mrcyjanek/cargadgetd_app_maps/render"
 )
 
-// Still is one Render result. Ready is false while the style or tiles are
-// still loading and the drive should ask again. Ready with a nil image means
-// this renderer cannot draw: the loading field stays and the painter stops.
-// Ready with an image is the view, pitch and heading already applied.
-// ZoomMiss means Scout had no tiles at the asked zoom. DrawnZoom is the
-// closest zoom that did load, and the image is that view.
 type Still struct {
 	Img       *image.RGBA
 	Ready     bool
@@ -30,15 +24,10 @@ type Still struct {
 	DrawnZoom float64
 }
 
-// Render draws one still of job. The default has no native renderer, so it
-// is finished with nothing to show. A build with the maplibrenative tag
-// replaces this.
 var Render = func(render.Job) Still {
 	return Still{Ready: true}
 }
 
-// Engine publishes that still. Heading and pitch are part of the image,
-// so a change in either asks for another one.
 type Engine struct {
 	mu     sync.Mutex
 	img    *image.RGBA
@@ -49,13 +38,10 @@ type Engine struct {
 	logged bool
 }
 
-// releaseSession drops the native map and its EGL context. The tagged
-// build sets it; the stub leaves it empty.
 var releaseSession = func() {}
 
-// projectStill maps ground points through the camera of the last still.
-// The stub has no camera, so it declines. The tagged build uses MapLibre's
-// projection of the frame it just drew.
+var SetDebug = func(bool) {}
+
 var projectStill = func([]render.LatLng) (xs, ys []float64, ok bool) {
 	return nil, nil, false
 }
@@ -145,13 +131,25 @@ func styleName(s string) string {
 }
 
 func fresh(have, cam render.Cam) bool {
-	if math.Abs(angDelta(have.Heading, cam.Heading)) > 1 {
+	if math.Abs(angDelta(have.Heading, cam.Heading)) > 0.2 {
 		return false
 	}
-	if math.Abs(have.Pitch-cam.Pitch) > 0.05 || math.Abs(have.Zoom-cam.Zoom) > 0.08 {
+	if math.Abs(have.Pitch-cam.Pitch) > 0.01 || math.Abs(have.Zoom-cam.Zoom) > 0.01 {
 		return false
 	}
-	return meters(have.Lat, have.Lon, cam.Lat, cam.Lon) < 8
+	return meters(have.Lat, have.Lon, cam.Lat, cam.Lon) < pixelMeters(have.Lat, have.Zoom)
+}
+
+func pixelMeters(lat, zoom float64) float64 {
+	c := math.Cos(lat * math.Pi / 180)
+	if c < 0.01 {
+		c = 0.01
+	}
+	if zoom < 0 {
+		zoom = 0
+	}
+	const earth = 6371000.0
+	return 2 * math.Pi * earth * c / (256 * math.Exp2(zoom))
 }
 
 func angDelta(a, b float64) float64 {

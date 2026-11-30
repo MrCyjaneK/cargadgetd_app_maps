@@ -16,7 +16,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
+
+static volatile int debug_on;
+
+void cg_ml_debug(int on) { debug_on = on ? 1 : 0; }
+
+static int64_t cg_usec(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static int64_t copy_us;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
@@ -148,7 +161,9 @@ static void cg_on_done(void *user, const mln_completion_result *result) {
 		if (px == NULL) {
 			s->status = MLN_STATUS_NATIVE_ERROR;
 		} else {
+			int64_t t0 = cg_usec();
 			cg_copy_straight(px, rb->data.data, w, h, stride);
+			copy_us = cg_usec() - t0;
 			s->pixels = px;
 			s->w = (int)w;
 			s->h = (int)h;
@@ -387,19 +402,63 @@ static void cg_remember_ceiling(double zoom, double lat, double lon) {
 	}
 }
 
-/* drawn is the camera that produced the pixels. done is the camera the
-   painter asked for, so a backed-off zoom still answers that request. */
-static int cg_still(const cg_ml_job *drawn, const cg_ml_job *done) {
-	mln_diagnostic d = cg_diag();
-	mln_completion still = cg_completion(0);
+typedef struct cg_stage {
+	int64_t render, read, unpack, snap;
+} cg_stage;
+
+static long cg_ms(int64_t us) { return (long)(us / 1000); }
+
+static void cg_log_still(const cg_ml_job *job, int step, const char *how, int64_t cam, int64_t style, const cg_stage *st) {
+	int64_t read, total;
+	if (!debug_on || job == NULL || st == NULL) {
+		return;
+	}
+	read = st->read - st->unpack;
+	if (read < 0) {
+		read = 0;
+	}
+	total = cam + style + st->render + st->read + st->snap;
+	fprintf(stderr,
+		"maps: still %s %dx%d z%.1f step %d cam %ldms style %ldms render %ldms read %ldms unpack %ldms snap %ldms total %ldms\n",
+		how, job->w, job->h, job->zoom, step, cg_ms(cam), cg_ms(style), cg_ms(st->render), cg_ms(read), cg_ms(st->unpack),
+		cg_ms(st->snap), cg_ms(total));
+}
+
+static int cg_still(const cg_ml_job *drawn, const cg_ml_job *done, cg_stage *st) {
+	int64_t t0;
+	mln_diagnostic d;
+	mln_completion still;
+	mln_completion read;
+	d = cg_diag();
+	still = cg_completion(0);
+	if (st != NULL) {
+		memset(st, 0, sizeof *st);
+	}
+	t0 = cg_usec();
 	if (cg_failed("still", mln_map_request_still_image(map, &still, &d), &d) != 0) {
+		if (st != NULL) {
+			st->render = cg_usec() - t0;
+		}
 		return -1;
 	}
-	mln_completion read = cg_completion(1);
+	if (st != NULL) {
+		st->render = cg_usec() - t0;
+	}
+	copy_us = 0;
+	t0 = cg_usec();
+	read = cg_completion(1);
 	if (cg_failed("readback", mln_render_session_read_texture(session, &read, &d), &d) != 0 || slot.pixels == NULL) {
+		if (st != NULL) {
+			st->unpack = copy_us;
+			st->read = cg_usec() - t0;
+		}
 		free(slot.pixels);
 		slot.pixels = NULL;
 		return -1;
+	}
+	if (st != NULL) {
+		st->unpack = copy_us;
+		st->read = cg_usec() - t0;
 	}
 	if (slot.w != drawn->w || slot.h != drawn->h) {
 		free(slot.pixels);
@@ -407,6 +466,7 @@ static int cg_still(const cg_ml_job *drawn, const cg_ml_job *done) {
 		fprintf(stderr, "maps: maplibre readback %dx%d, wanted %dx%d\n", slot.w, slot.h, drawn->w, drawn->h);
 		return -1;
 	}
+	t0 = cg_usec();
 	mln_map_snapshot *snap = calloc(1, sizeof *snap);
 	int got_view = 0;
 	mln_map_view snapped;
@@ -419,6 +479,9 @@ static int cg_still(const cg_ml_job *drawn, const cg_ml_job *done) {
 			got_view = 1;
 		}
 		free(snap);
+	}
+	if (st != NULL) {
+		st->snap = cg_usec() - t0;
 	}
 	pthread_mutex_lock(&mu);
 	free(image);
@@ -459,15 +522,31 @@ static int cg_view(const cg_ml_job *want) {
 		dropped = 1;
 	}
 	for (step = 0; step < 20; step++) {
-		if (cg_camera(&draw) != 0 || cg_style(&draw) != 0) {
+		cg_stage st;
+		int64_t cam0, style0, cam, style;
+		const char *how;
+		memset(&st, 0, sizeof st);
+		cam0 = cg_usec();
+		if (cg_camera(&draw) != 0) {
+			cg_log_still(&draw, step, "camera", cg_usec() - cam0, 0, &st);
 			return -1;
 		}
-		if (cg_still(&draw, want) == 0) {
+		cam = cg_usec() - cam0;
+		style0 = cg_usec();
+		if (cg_style(&draw) != 0) {
+			cg_log_still(&draw, step, "style", cam, cg_usec() - style0, &st);
+			return -1;
+		}
+		style = cg_usec() - style0;
+		if (cg_still(&draw, want, &st) == 0) {
+			cg_log_still(&draw, step, "ok", cam, style, &st);
 			if (dropped) {
 				cg_remember_ceiling(draw.zoom, want->lat, want->lon);
 			}
 			return 0;
 		}
+		how = cg_is_418() ? "418" : "fail";
+		cg_log_still(&draw, step, how, cam, style, &st);
 		if (!cg_is_418()) {
 			return -1;
 		}

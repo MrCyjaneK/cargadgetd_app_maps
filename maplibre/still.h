@@ -25,4 +25,6 @@ void cg_ml_pause(void);
 /* Projects n points through the camera of the last still. 0 on success. */
 int cg_ml_project(const double *lat, const double *lon, int n, double *x, double *y);
 
+void cg_ml_debug(int on);
+
 #endif

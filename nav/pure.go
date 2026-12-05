@@ -1,14 +1,15 @@
 package nav
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/godbus/dbus/v5"
 )
 
 const (
@@ -21,26 +22,21 @@ const (
 
 // Scalar properties only. The route array is fetched on its own, and not
 // on this one-second poll: a long trip is hundreds of kilobytes.
-const fetchScript = `
-dest=` + pmDest + `
-path=` + pmPath + `
-iface=` + pmIface + `
-for p in hasRoute running alongRoute directionValid icon manDist manTime street narrative destDist destTime destEta direction progress roundaboutExit; do
-  v=$(gdbus call --session --dest "$dest" --object-path "$path" --method org.freedesktop.DBus.Properties.Get "$iface" "$p" 2>/dev/null) || continue
-  printf '%s\t%s\n' "$p" "$v"
-done
-`
+var scalarProps = []string{
+	"hasRoute", "running", "alongRoute", "directionValid",
+	"icon", "manDist", "manTime", "street", "narrative",
+	"destDist", "destTime", "destEta", "direction",
+	"progress", "roundaboutExit",
+}
 
 const (
 	routeEvery   = 10 * time.Second
 	routeTimeout = 5 * time.Second
 )
 
-const routeScript = `gdbus call --session --dest ` + pmDest + ` --object-path ` + pmPath + ` --method org.freedesktop.DBus.Properties.Get ` + pmIface + ` route`
-
 var (
-	runFetch = fetchScalars
-	runRoute = fetchRoute
+	runFetch = func(s *pureSource) (Trip, error) { return s.fetchScalars() }
+	runRoute = func(s *pureSource) ([]Point, error) { return s.fetchRoute() }
 )
 
 type pureSource struct {
@@ -48,6 +44,7 @@ type pureSource struct {
 	trip    Trip
 	route   []Point
 	routeAt time.Time
+	conn    *dbus.Conn
 
 	once sync.Once
 	stop chan struct{}
@@ -84,13 +81,9 @@ func (s *pureSource) poll() {
 		return
 	default:
 	}
-	out, err := runFetch()
-	trip := Trip{Err: ErrNotRunning}
-	if err == nil {
-		trip = parseFetch(out)
-		if !trip.OK {
-			trip.Err = ErrNotRunning
-		}
+	trip, err := runFetch(s)
+	if err != nil || !trip.OK {
+		trip = Trip{Err: ErrNotRunning}
 	}
 	fetchPath := false
 	s.mu.Lock()
@@ -109,11 +102,10 @@ func (s *pureSource) poll() {
 }
 
 func (s *pureSource) loadRoute() {
-	out, err := runRoute()
+	pts, err := runRoute(s)
 	if err != nil {
 		return
 	}
-	pts := parseRoute(out)
 	s.mu.Lock()
 	if s.trip.HasRoute {
 		s.route = pts
@@ -136,39 +128,107 @@ func (s *pureSource) Snapshot() Trip {
 func (s *pureSource) Close() {
 	s.once.Do(func() { close(s.stop) })
 	<-s.done
+	s.mu.Lock()
+	s.closeConn()
+	s.mu.Unlock()
 }
 
-func fetchRoute() (string, error) {
-	return runCmd(routeTimeout, "sh", "-c", routeScript)
-}
-
-func fetchScalars() (string, error) {
-	return runCmd(pmTimeout, "sh", "-c", fetchScript)
-}
-
-func runCmd(limit time.Duration, name string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+func (s *pureSource) fetchScalars() (Trip, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), pmTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Env = sessionBusEnv()
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	err := cmd.Run()
-	out := buf.String()
-	if ctx.Err() == context.DeadlineExceeded {
-		return out, fmt.Errorf("gdbus timed out")
+	props := map[string]any{}
+	var first error
+	for _, name := range scalarProps {
+		v, err := s.get(ctx, name)
+		if err != nil {
+			if first == nil {
+				first = err
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		props[name] = v.Value()
 	}
-	if err != nil {
-		return out, err
+	if len(props) == 0 {
+		if first == nil {
+			first = fmt.Errorf("no session bus")
+		}
+		return Trip{}, first
 	}
-	return out, nil
+	return tripFrom(props), nil
 }
 
-func sessionBusEnv() []string {
-	env := os.Environ()
-	if strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS")) != "" {
-		return env
+func (s *pureSource) fetchRoute() ([]Point, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), routeTimeout)
+	defer cancel()
+	v, err := s.get(ctx, "route")
+	if err != nil {
+		return nil, err
+	}
+	return routeFrom(v.Value()), nil
+}
+
+func (s *pureSource) get(ctx context.Context, name string) (dbus.Variant, error) {
+	conn, err := s.dial()
+	if err != nil {
+		return dbus.Variant{}, err
+	}
+	var v dbus.Variant
+	err = conn.Object(pmDest, dbus.ObjectPath(pmPath)).CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", 0, pmIface, name).Store(&v)
+	if err != nil {
+		if errors.Is(err, dbus.ErrClosed) {
+			s.mu.Lock()
+			if s.conn == conn {
+				s.closeConn()
+			}
+			s.mu.Unlock()
+		}
+		return dbus.Variant{}, err
+	}
+	return v, nil
+}
+
+func (s *pureSource) dial() (*dbus.Conn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.conn != nil {
+		return s.conn, nil
+	}
+	sock := sessionSocket()
+	if sock == "" {
+		return nil, fmt.Errorf("no session bus socket")
+	}
+	conn, err := dbus.Connect("unix:path=" + sock)
+	if err != nil {
+		return nil, err
+	}
+	s.conn = conn
+	return conn, nil
+}
+
+func (s *pureSource) closeConn() {
+	if s.conn == nil {
+		return
+	}
+	s.conn.Close()
+	s.conn = nil
+}
+
+// sessionSocket is the unix socket for the session bus. An address already
+// in DBUS_SESSION_BUS_ADDRESS wins. Otherwise the usual Sailfish paths
+// are tried, including the defaultuser uid 100000.
+func sessionSocket() string {
+	addr := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
+	if i := strings.Index(addr, "unix:path="); i >= 0 {
+		rest := addr[i+len("unix:path="):]
+		if c := strings.IndexByte(rest, ','); c >= 0 {
+			rest = rest[:c]
+		}
+		if rest != "" {
+			return rest
+		}
 	}
 	candidates := []string{
 		fmt.Sprintf("/run/user/%d/dbus/user_bus_socket", os.Getuid()),
@@ -179,8 +239,8 @@ func sessionBusEnv() []string {
 	}
 	for _, sock := range candidates {
 		if _, err := os.Stat(sock); err == nil {
-			return append(env, "DBUS_SESSION_BUS_ADDRESS=unix:path="+sock)
+			return sock
 		}
 	}
-	return env
+	return ""
 }

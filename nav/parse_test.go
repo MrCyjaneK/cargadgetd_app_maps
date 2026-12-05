@@ -6,24 +6,24 @@ import (
 	"testing"
 )
 
-const sampleFetch = "hasRoute\t(<true>,)\n" +
-	"running\t(<true>,)\n" +
-	"alongRoute\t(<true>,)\n" +
-	"directionValid\t(<true>,)\n" +
-	"direction\t(<90.5>,)\n" +
-	"icon\t(<'turn-right'>,)\n" +
-	"manDist\t(<'200 m'>,)\n" +
-	"manTime\t(<'30 s'>,)\n" +
-	"street\t(<'High Street'>,)\n" +
-	"narrative\t(<'Turn right onto High Street'>,)\n" +
-	"destDist\t(<'12 km'>,)\n" +
-	"destTime\t(<'18 min'>,)\n" +
-	"destEta\t(<'15:42'>,)\n" +
-	"progress\t(<40>,)\n" +
-	"roundaboutExit\t(<0>,)\n"
-
-func TestParseFetch(t *testing.T) {
-	n := parseFetch(sampleFetch)
+func TestTripFrom(t *testing.T) {
+	n := tripFrom(map[string]any{
+		"hasRoute":       true,
+		"running":        true,
+		"alongRoute":     true,
+		"directionValid": true,
+		"direction":      90.5,
+		"icon":           "turn-right",
+		"manDist":        "200 m",
+		"manTime":        "30 s",
+		"street":         "High Street",
+		"narrative":      "Turn right onto High Street",
+		"destDist":       "12 km",
+		"destTime":       "18 min",
+		"destEta":        "15:42",
+		"progress":       int32(40),
+		"roundaboutExit": int32(0),
+	})
 	if !n.OK || !n.HasRoute || !n.Running || !n.AlongRoute || !n.DirectionValid {
 		t.Fatalf("%+v", n)
 	}
@@ -36,26 +36,35 @@ func TestParseFetch(t *testing.T) {
 	if n.Icon != "turn-right" || n.Progress != 40 || n.Direction != 90.5 {
 		t.Fatalf("icon %+v", n)
 	}
-	exit := parseFetch("hasRoute\t(<true>,)\nroundaboutExit\t(<int32 2>,)\n")
+	exit := tripFrom(map[string]any{"hasRoute": true, "roundaboutExit": int32(2)})
 	if !exit.OK || exit.RoundaboutExit != 2 {
 		t.Fatalf("exit %+v", exit)
 	}
-	quoted := parseFetch("narrative\t(<'O\\'Brien'>,)\n")
+	quoted := tripFrom(map[string]any{"narrative": "O'Brien"})
 	if quoted.Narrative != "O'Brien" {
 		t.Fatalf("quote %q", quoted.Narrative)
 	}
 }
 
-func TestParseFetchIdle(t *testing.T) {
-	out := "hasRoute\t(<false>,)\ndestDist\t(<'-'>,)\ndestTime\t(<'-'>,)\nmanDist\t(<'-'>,)\nnarrative\t(<''>,)\n"
-	n := parseFetch(out)
+func TestTripFromIdle(t *testing.T) {
+	n := tripFrom(map[string]any{
+		"hasRoute":  false,
+		"destDist":  "-",
+		"destTime":  "-",
+		"manDist":   "-",
+		"narrative": "",
+	})
 	if !n.OK || n.HasRoute || Plain(n.ManDist) != "" || Remain(n) != "" {
 		t.Fatalf("%+v remain %q", n, Remain(n))
 	}
 }
 
-func TestParseFetchEmpty(t *testing.T) {
-	n := parseFetch("")
+func TestTripFromEmpty(t *testing.T) {
+	n := tripFrom(nil)
+	if n.OK || n.HasRoute {
+		t.Fatalf("%+v", n)
+	}
+	n = tripFrom(map[string]any{})
 	if n.OK || n.HasRoute {
 		t.Fatalf("%+v", n)
 	}
@@ -80,10 +89,10 @@ func TestPollError(t *testing.T) {
 		runFetch = prevF
 		runRoute = prevR
 	})
-	runFetch = func() (string, error) { return "", errStub }
-	runRoute = func() (string, error) {
+	runFetch = func(*pureSource) (Trip, error) { return Trip{}, errStub }
+	runRoute = func(*pureSource) ([]Point, error) {
 		t.Fatal("route fetched without a trip")
-		return "", errStub
+		return nil, errStub
 	}
 	s := &pureSource{stop: make(chan struct{})}
 	s.poll()
@@ -91,46 +100,60 @@ func TestPollError(t *testing.T) {
 	if tr.Err != ErrNotRunning || tr.HasRoute {
 		t.Fatalf("%+v", tr)
 	}
-	runFetch = func() (string, error) { return sampleFetch, nil }
-	runRoute = func() (string, error) { return "(<[50.1, 19.2, 50.2, 19.3]>,)", nil }
+	runFetch = func(*pureSource) (Trip, error) {
+		return Trip{OK: true, HasRoute: true, Running: true, Street: "High Street"}, nil
+	}
+	runRoute = func(*pureSource) ([]Point, error) {
+		return []Point{{Lat: 1.25, Lon: -2.5}, {Lat: 3.75, Lon: 4.5}}, nil
+	}
 	s.poll()
 	tr = s.Snapshot()
 	if tr.Err != "" || !tr.HasRoute || tr.Street != "High Street" || !tr.Running {
 		t.Fatalf("after poll %+v", tr)
 	}
 	pts := s.Route()
-	if len(pts) != 2 || pts[0].Lat != 50.1 || pts[0].Lon != 19.2 || pts[1].Lat != 50.2 || pts[1].Lon != 19.3 {
+	if len(pts) != 2 || pts[0].Lat != 1.25 || pts[0].Lon != -2.5 || pts[1].Lat != 3.75 || pts[1].Lon != 4.5 {
 		t.Fatalf("route %+v", pts)
 	}
 	calls := 0
-	runRoute = func() (string, error) {
+	runRoute = func(*pureSource) ([]Point, error) {
 		calls++
-		return "", errStub
+		return nil, errStub
 	}
 	s.poll()
 	if calls != 0 {
 		t.Fatalf("refetched route %d", calls)
 	}
-	runFetch = func() (string, error) { return "hasRoute\t(<false>,)\n", nil }
+	runFetch = func(*pureSource) (Trip, error) {
+		return Trip{OK: true, HasRoute: false}, nil
+	}
 	s.poll()
 	if s.Route() != nil {
 		t.Fatal("route kept after clear")
 	}
 }
 
-func TestParseRoute(t *testing.T) {
-	pts := parseRoute("(<[10.5, -20.25, 10.6, -20.1, 48.14, 11.57]>,)")
+func TestRouteFrom(t *testing.T) {
+	pts := routeFrom([]float64{10.5, -20.25, 10.6, -20.1, 48.14, 11.57})
 	if len(pts) != 3 || pts[2].Lat != 48.14 || pts[2].Lon != 11.57 {
 		t.Fatalf("%+v", pts)
 	}
-	if parseRoute("(<[1.0, 2.0, 3.0]>,)") != nil && len(parseRoute("(<[1.0, 2.0, 3.0]>,)")) != 1 {
+	nested := routeFrom([][]float64{{1.25, -2.5}, {3.75, 4.5}})
+	if len(nested) != 2 || nested[0].Lat != 1.25 || nested[0].Lon != -2.5 || nested[1].Lat != 3.75 || nested[1].Lon != 4.5 {
+		t.Fatalf("nested %+v", nested)
+	}
+	if routeFrom([]float64{1.0, 2.0, 3.0}) != nil && len(routeFrom([]float64{1.0, 2.0, 3.0})) != 1 {
 		t.Fatal("odd tail")
 	}
-	odd := parseRoute("(<[1.5, 2.5, 9]>,)")
+	odd := routeFrom([]float64{1.5, 2.5, 9})
 	if len(odd) != 1 || odd[0].Lat != 1.5 || odd[0].Lon != 2.5 {
 		t.Fatalf("odd %+v", odd)
 	}
-	if parseRoute("(<@ad []>,)") != nil || parseRoute("") != nil {
+	short := routeFrom([][]float64{{1.5, 2.5}, {9}})
+	if len(short) != 1 || short[0].Lat != 1.5 || short[0].Lon != 2.5 {
+		t.Fatalf("short %+v", short)
+	}
+	if routeFrom([][]float64{}) != nil || routeFrom([]float64{}) != nil || routeFrom(nil) != nil {
 		t.Fatal("empty route")
 	}
 }

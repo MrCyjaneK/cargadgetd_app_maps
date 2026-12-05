@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	fyne.io/fyne/v2 v2.6.3
+	github.com/godbus/dbus/v5 v5.1.0
 	github.com/mrcyjanek/cargadgetd_sdk v0.0.0-20261111190336-3d102e5cf6b6
 	github.com/paulmach/orb v0.12.0
 	github.com/srwiley/oksvg v0.0.0-20221011165216-be6e8873101c

@@ -67,6 +67,7 @@ func renderNative(job render.Job) Still {
 		zoom:    C.double(job.Cam.Zoom),
 		bearing: C.double(job.Cam.Heading),
 		pitch:   C.double(job.Cam.Pitch * 50),
+		focus_y: C.double(render.FollowAnchor),
 		w:       C.int(job.W),
 		h:       C.int(job.H),
 	}

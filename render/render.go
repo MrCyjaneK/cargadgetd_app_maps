@@ -8,6 +8,10 @@ import (
 	"time"
 )
 
+// FollowAnchor is the screen height fraction of the car while following.
+// The camera center draws here so the road ahead stays in view.
+const FollowAnchor = 0.62
+
 // Cam is the view the engine draws. Pitch is 0 when flat and 1 at full tilt.
 type Cam struct {
 	Lat, Lon float64
@@ -23,9 +27,8 @@ type LatLng struct {
 }
 
 // Marks is the route and the position a backend draws with its own camera.
-// Follow means the camera is on the car: the vector picture puts the arrow
-// on its anchor, and a MapLibre still puts it on the center of that still.
-// A browse projects the car instead.
+// Follow means the camera is on the car: both pictures put the arrow
+// on FollowAnchor. A browse projects the car instead.
 type Marks struct {
 	Route  []LatLng
 	Car    LatLng

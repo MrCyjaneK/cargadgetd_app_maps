@@ -37,9 +37,14 @@ func TestStillMarksFollowCenterAndRoute(t *testing.T) {
 	if mid.R != colRoute.R || mid.G != colRoute.G || mid.B != colRoute.B {
 		t.Fatalf("route %+v", mid)
 	}
-	arrow := dst.RGBAAt(40, 22)
+	h := 60
+	ay := int(float64(h) * render.FollowAnchor)
+	arrow := dst.RGBAAt(40, ay)
 	if arrow.R != colLime.R || arrow.G != colLime.G {
-		t.Fatalf("follow arrow %+v", arrow)
+		t.Fatalf("follow arrow %+v at %d", arrow, ay)
+	}
+	if dst.RGBAAt(40, 16).R == colLime.R && dst.RGBAAt(40, 16).G == colLime.G {
+		t.Fatal("follow arrow stayed on the center")
 	}
 }
 
@@ -49,7 +54,7 @@ func TestStillMarksBrowseProjectsCar(t *testing.T) {
 		xs := make([]float64, len(pts))
 		ys := make([]float64, len(pts))
 		xs[len(pts)-1] = 18
-		ys[len(pts)-1] = 40
+		ys[len(pts)-1] = 14
 		return xs, ys, true
 	}
 	t.Cleanup(func() { projectStill = prev })
@@ -61,10 +66,12 @@ func TestStillMarksBrowseProjectsCar(t *testing.T) {
 	if !e.DrawFrame(dst, render.Cam{Has: true}, marks, time.Time{}) {
 		t.Fatal("still did not draw")
 	}
-	if dst.RGBAAt(40, 22).R == colLime.R && dst.RGBAAt(40, 22).G == colLime.G {
-		t.Fatal("browse arrow stayed on the center")
+	h := 60
+	ay := int(float64(h) * render.FollowAnchor)
+	if dst.RGBAAt(40, ay).R == colLime.R && dst.RGBAAt(40, ay).G == colLime.G {
+		t.Fatal("browse arrow stayed on the follow anchor")
 	}
-	got := dst.RGBAAt(18, 30)
+	got := dst.RGBAAt(18, 14)
 	if got.R != colLime.R || got.G != colLime.G {
 		t.Fatalf("projected arrow %+v", got)
 	}

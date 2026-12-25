@@ -57,7 +57,7 @@ func TestCameraStaysOnLastServedZoom(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		c.step(t0.Add(time.Duration(i)*250*time.Millisecond), fix)
 	}
-	if c.zoom < 14.01 || c.zoom > 14.03 {
+	if c.zoom < 14.05 || c.zoom > 14.6 {
 		t.Fatalf("creep %v", c.zoom)
 	}
 }
@@ -104,7 +104,7 @@ func TestHeadingDoesNotSnapNinety(t *testing.T) {
 	for i := 1; i <= 4; i++ {
 		c.step(t0.Add(time.Duration(i)*250*time.Millisecond), fix)
 	}
-	if c.heading < 3 || c.heading > 4 {
+	if c.heading < 20 || c.heading > 85 {
 		t.Fatalf("heading %v", c.heading)
 	}
 }
@@ -151,17 +151,50 @@ func TestHeadingHoldsThroughACrawl(t *testing.T) {
 		t.Fatalf("crawl %v", c.heading)
 	}
 	fix.Kmh = 3
-	for i := 1; i <= 12; i++ {
-		c.step(t0.Add(time.Duration(i+1)*time.Second), fix)
+	for i := 1; i <= 40; i++ {
+		c.step(t0.Add(time.Duration(i)*250*time.Millisecond), fix)
 	}
-	if c.heading < 75 || c.heading > 85 {
-		t.Fatalf("slow north %v", c.heading)
+	if math.Abs(c.heading-90) > 1 {
+		t.Fatalf("light %v", c.heading)
 	}
-	for i := 13; i <= 120; i++ {
-		c.step(t0.Add(time.Duration(i+1)*time.Second), fix)
+}
+
+func TestParkEasesNorthAfterALongStop(t *testing.T) {
+	var c mapCam
+	c.tilt = tiltDriving
+	t0 := time.Date(2026, 10, 28, 0, 0, 0, 0, time.UTC)
+	fix := loc{HasPos: true, Lat: 50, Lon: 19, HasSpeed: true, Kmh: 40, HasCourse: true, Course: 90}
+	c.step(t0, fix)
+	if c.pitch != 1 {
+		t.Fatalf("drive pitch %v", c.pitch)
 	}
-	if c.heading > 1 {
-		t.Fatalf("north %v", c.heading)
+	fix.Kmh = 0
+	fix.Course = 0
+	stop := t0.Add(time.Second)
+	c.step(stop, fix)
+	c.step(stop.Add(30*time.Second), fix)
+	if math.Abs(c.heading-90) > 1 {
+		t.Fatalf("short stop %v", c.heading)
+	}
+	if c.pitch < 0.95 {
+		t.Fatalf("short stop pitch %v", c.pitch)
+	}
+	park := stop.Add(camParkHold)
+	c.step(park, fix)
+	if !c.parked || c.following {
+		t.Fatalf("park %+v", c)
+	}
+	if c.heading < 80 || c.heading > 90 {
+		t.Fatalf("park jumped %v", c.heading)
+	}
+	for i := 1; i <= 16; i++ {
+		c.step(park.Add(time.Duration(i)*250*time.Millisecond), fix)
+	}
+	if c.heading > 80 {
+		t.Fatalf("park ease %v", c.heading)
+	}
+	if c.heading < 20 {
+		t.Fatalf("park snapped %v", c.heading)
 	}
 }
 
@@ -284,6 +317,11 @@ func TestAheadScaleOpensWithSpeed(t *testing.T) {
 	c.ahead = 1
 	if math.Abs(c.zoomTarget()-interpZoom(100)) > 0.02 {
 		t.Fatalf("scale 1 %v", c.zoomTarget())
+	}
+	c.ahead = aheadDefault
+	c.zoomKmh = 30
+	if math.Abs(c.zoomTarget()-interpZoom(30)) > 0.02 {
+		t.Fatalf("city %v", c.zoomTarget())
 	}
 }
 

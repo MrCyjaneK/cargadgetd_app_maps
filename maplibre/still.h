@@ -4,9 +4,10 @@
 #include <stdint.h>
 
 /* One camera the painter asked for. pitch is degrees.
+   focus_y is where the center draws, 0 at the top and 1 at the bottom.
    style is an OSM Scout Mapbox style id, such as osmbright. */
 typedef struct cg_ml_job {
-	double lat, lon, zoom, bearing, pitch;
+	double lat, lon, zoom, bearing, pitch, focus_y;
 	int w, h;
 	char style[48];
 } cg_ml_job;

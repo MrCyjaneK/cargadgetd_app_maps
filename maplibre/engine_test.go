@@ -60,6 +60,16 @@ func TestFreshIsAboutOnePixel(t *testing.T) {
 	if fresh(have, turned) {
 		t.Fatal("a visible turn stayed on the old still")
 	}
+	zoomed := have
+	zoomed.Zoom += 0.003
+	if fresh(have, zoomed) {
+		t.Fatal("a zoom step stayed on the old still")
+	}
+	nudge := have
+	nudge.Zoom += 0.001
+	if !fresh(have, nudge) {
+		t.Fatal("a tiny zoom asked for a still")
+	}
 }
 
 func TestJobStampChangesWithStyle(t *testing.T) {

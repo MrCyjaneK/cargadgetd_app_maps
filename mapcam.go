@@ -3,22 +3,23 @@ package main
 import (
 	"math"
 	"time"
-)
 
-// The drive camera stays on the car. Heading slews, zoom eases with speed,
-// pitch eases with the tilt setting, and a jump of a few hundred meters
-// snaps instead of sliding across town. A finger drag holds the view where
-// it was left; after a quiet stretch it eases back onto the car.
+	"github.com/mrcyjanek/cargadgetd_app_maps/render"
+)
 
 const (
 	camHeadFast     = 12.0 // km/h: follow the GNSS course
-	camHeadSlow     = 6.0  // km/h: ease back to north
-	camHeadRate     = 3.5  // deg/s, so a right angle takes about 25s
-	camZoomOutTau   = 15.0
-	camZoomInTau    = 60.0
-	camZoomOut      = 0.1   // levels per second, opening back out
-	camZoomIn       = 0.018 // levels per second, creeping in on the detail
-	camZoomSpeedTau = 8.0   // seconds, speed and accuracy that drive zoom
+	camHeadSlow     = 6.0  // km/h: hold heading; park timer runs below this
+	camHeadTau      = 0.5  // seconds, course follow
+	camHeadRate     = 80.0 // deg/s, so a right angle finishes in about a second
+	camParkHold     = 2 * time.Minute
+	camParkHeadTau  = 6.0  // seconds, slow ease to north after a long park
+	camParkHeadRate = 12.0 // deg/s, so a parked turn does not whip
+	camZoomOutTau   = 2.5
+	camZoomInTau    = 4.0
+	camZoomOut      = 0.7 // levels per second, opening back out
+	camZoomIn       = 0.45
+	camZoomSpeedTau = 3.0 // seconds, speed and accuracy that drive zoom
 	camPosTau       = 0.5
 	camSnapM        = 300.0
 	camDTMax        = 0.25
@@ -34,9 +35,10 @@ const (
 	aheadMin      = 1.0 // no extra ground
 	aheadMax      = 8.0 // eight times the speed-curve distance
 	aheadDefault  = 8.0
-	aheadFullKmh  = 80.0
+	aheadStartKmh = 50.0
+	aheadFullKmh  = 100.0
 	// The car and the arrow sit a bit below the center of the screen.
-	camAnchor = 0.62
+	camAnchor = render.FollowAnchor
 	// camClose is log2(5). The tight view keeps a fifth of the served frame.
 	camClose = 2.321928094887362
 	tilePx   = 256
@@ -70,6 +72,8 @@ type mapCam struct {
 	dragging    bool
 	browseUntil time.Time
 	hasCar      bool
+	parked      bool // long stop: easing toward north-up
+	stopSince   time.Time
 	// missOn holds the closest zoom Scout could draw around missLat/missLon.
 	missOn           bool
 	missZoom         float64
@@ -120,14 +124,17 @@ func (c *mapCam) advance(now time.Time, fix loc) {
 		c.zoom = c.zoomStart()
 		c.pitch = c.wantPitch()
 		c.has = true
+		if !c.following {
+			c.stopSince = now
+		}
 		return
 	}
-	c.retarget(fix)
+	c.retarget(now, fix)
 	if c.browsing {
 		return
 	}
 	c.easePos(fix, dt)
-	c.slewHead(dt)
+	c.easeHead(dt)
 	c.easeZoomInput(fix, dt)
 	c.easeZoom(dt)
 	c.easePitch(dt)
@@ -165,7 +172,7 @@ func (c *mapCam) takeDT(now time.Time) float64 {
 	return dt
 }
 
-func (c *mapCam) retarget(fix loc) {
+func (c *mapCam) retarget(now time.Time, fix loc) {
 	spd := 0.0
 	if fix.HasSpeed {
 		spd = float64(fix.Kmh)
@@ -174,25 +181,53 @@ func (c *mapCam) retarget(fix loc) {
 	case spd >= camHeadFast && fix.HasCourse:
 		c.targetHead = normDeg(fix.Course)
 		c.following = true
-	case spd < camHeadSlow:
-		c.targetHead = 0
-		c.following = false
+		c.parked = false
+		c.stopSince = time.Time{}
+	case spd >= camHeadSlow:
+		// Crawl: keep the last heading. Course at walking pace is noise.
+		if c.parked {
+			c.targetHead = c.heading
+		}
+		c.parked = false
+		c.stopSince = time.Time{}
+	default:
+		if c.stopSince.IsZero() {
+			c.stopSince = now
+		}
+		if c.following && now.Sub(c.stopSince) >= camParkHold {
+			c.parked = true
+			c.following = false
+			c.targetHead = 0
+		}
 	}
 }
 
-func (c *mapCam) slewHead(dt float64) {
+func (c *mapCam) easeHead(dt float64) {
 	d := angDelta(c.heading, c.targetHead)
-	maxD := camHeadRate * dt
-	if math.Abs(d) <= maxD {
+	if math.Abs(d) < 1e-3 {
 		c.heading = c.targetHead
 		return
 	}
-	if d > 0 {
-		c.heading += maxD
-	} else {
-		c.heading -= maxD
+	tau := camHeadTau
+	rate := camHeadRate
+	if c.parked {
+		tau = camParkHeadTau
+		rate = camParkHeadRate
 	}
-	c.heading = normDeg(c.heading)
+	step := d
+	if dt > 0 && tau > 0 {
+		step = d * (1 - math.Exp(-dt/tau))
+	}
+	maxD := rate * dt
+	if maxD < 0 {
+		maxD = 0
+	}
+	if step > maxD {
+		step = maxD
+	} else if step < -maxD {
+		step = -maxD
+	}
+	c.heading = normDeg(c.heading + step)
 }
 
 // zoomStart is the first frame: the close view. Speed opens it afterwards.
@@ -285,22 +320,22 @@ func (c *mapCam) holdZoomMiss() {
 
 // aheadDrop is how many zoom levels the scale opens at this speed.
 // A scale of 1 adds nothing. 8 is three levels, and only once the eased
-// speed is up near aheadFullKmh. A parked fix stays on the close view.
+// speed is up near aheadFullKmh. City speeds stay on the close view.
 func (c *mapCam) aheadDrop(kmh float64) float64 {
-	if c.ahead <= 1 || kmh <= 0 {
+	if c.ahead <= 1 || kmh <= aheadStartKmh {
 		return 0
 	}
 	return math.Log2(c.ahead) * aheadBlend(kmh)
 }
 
 func aheadBlend(kmh float64) float64 {
-	if kmh <= 0 {
+	if kmh <= aheadStartKmh {
 		return 0
 	}
 	if kmh >= aheadFullKmh {
 		return 1
 	}
-	t := kmh / aheadFullKmh
+	t := (kmh - aheadStartKmh) / (aheadFullKmh - aheadStartKmh)
 	return t * t * (3 - 2*t)
 }
 

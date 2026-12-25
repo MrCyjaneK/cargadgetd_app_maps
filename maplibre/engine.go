@@ -57,7 +57,7 @@ func (e *Engine) JobStamp(cam render.Cam, style string, w, h int) string {
 	if e.have && e.style == style && e.w == w && e.h == h && fresh(e.cam, cam) {
 		return ""
 	}
-	return fmt.Sprintf("ml|%s|%.5f|%.5f|%.2f|%.1f|%.2f|%dx%d",
+	return fmt.Sprintf("ml|%s|%.5f|%.5f|%.4f|%.1f|%.2f|%dx%d",
 		style, cam.Lat, cam.Lon, cam.Zoom, cam.Heading, cam.Pitch, w, h)
 }
 
@@ -134,7 +134,7 @@ func fresh(have, cam render.Cam) bool {
 	if math.Abs(angDelta(have.Heading, cam.Heading)) > 0.2 {
 		return false
 	}
-	if math.Abs(have.Pitch-cam.Pitch) > 0.01 || math.Abs(have.Zoom-cam.Zoom) > 0.01 {
+	if math.Abs(have.Pitch-cam.Pitch) > 0.01 || math.Abs(have.Zoom-cam.Zoom) > 0.002 {
 		return false
 	}
 	return meters(have.Lat, have.Lon, cam.Lat, cam.Lon) < pixelMeters(have.Lat, have.Zoom)

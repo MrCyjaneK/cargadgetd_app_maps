@@ -96,7 +96,7 @@ static mln_diagnostic cg_diag(void) {
 static int cg_same(const cg_ml_job *a, const cg_ml_job *b) {
 	return a->w == b->w && a->h == b->h && a->lat == b->lat && a->lon == b->lon &&
 	       a->zoom == b->zoom && a->bearing == b->bearing && a->pitch == b->pitch &&
-	       strcmp(a->style, b->style) == 0;
+	       a->focus_y == b->focus_y && strcmp(a->style, b->style) == 0;
 }
 
 static void cg_copy_straight(uint8_t *dst, const uint8_t *src, uint32_t w, uint32_t h, uint32_t stride) {
@@ -321,12 +321,17 @@ static int cg_camera(const cg_ml_job *job) {
 	update.size = sizeof update;
 	update.mode = MLN_CAMERA_UPDATE_MODE_JUMP;
 	update.camera.size = sizeof update.camera;
-	update.camera.fields = MLN_CAMERA_OPTION_CENTER | MLN_CAMERA_OPTION_ZOOM | MLN_CAMERA_OPTION_BEARING | MLN_CAMERA_OPTION_PITCH;
+	update.camera.fields = MLN_CAMERA_OPTION_CENTER | MLN_CAMERA_OPTION_ZOOM | MLN_CAMERA_OPTION_BEARING | MLN_CAMERA_OPTION_PITCH | MLN_CAMERA_OPTION_FOCUS;
 	update.camera.center.latitude = job->lat;
 	update.camera.center.longitude = job->lon;
 	update.camera.zoom = job->zoom;
 	update.camera.bearing = job->bearing;
 	update.camera.pitch = job->pitch;
+	update.camera.focus.x = 0.5;
+	update.camera.focus.y = job->focus_y;
+	if (update.camera.focus.y <= 0.0 || update.camera.focus.y >= 1.0) {
+		update.camera.focus.y = 0.5;
+	}
 	mln_diagnostic d = cg_diag();
 	mln_completion c = cg_completion(0);
 	return cg_failed("camera", mln_map_update_camera(map, &update, &c, &d), &d);

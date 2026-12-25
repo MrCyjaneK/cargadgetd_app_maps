@@ -15,9 +15,6 @@ var (
 	colEdge  = color.NRGBA{R: 8, G: 12, B: 8, A: 255}
 )
 
-// paintStillMarks strokes the route and the position through the still's
-// camera. Following puts the arrow on the center of that picture, which is
-// where MapLibre drew the camera. A browse uses the projected car.
 func paintStillMarks(dst *image.RGBA, marks render.Marks) {
 	if dst == nil {
 		return
@@ -45,7 +42,7 @@ func paintStillMarks(dst *image.RGBA, marks render.Marks) {
 		strokeRoute(dst, xs[:len(marks.Route)], ys[:len(marks.Route)])
 	}
 	if marks.Follow && marks.HasCar {
-		paintArrow(dst, b.Min.X+w/2, b.Min.Y+h/2)
+		paintArrow(dst, b.Min.X+w/2, b.Min.Y+int(float64(h)*render.FollowAnchor))
 		return
 	}
 	if car >= 0 && xs != nil && pointOnScreen(xs[car], ys[car], w, h) {

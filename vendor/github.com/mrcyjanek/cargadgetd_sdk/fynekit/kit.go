@@ -134,10 +134,11 @@ func (k *Kit) prepare(w, h int) *image.RGBA {
 		return last
 	}
 	c.Resize(fyne.NewSize(float32(w), float32(h)))
-	// Fyne drops unused widget renderers after 1 minute. Software Capture
-	// then CreateRenderer without Layout, and Resize is a no-op at the same
-	// size, so icons vanish and labels snap left while hit boxes stay.
 	relayout(c.Content())
+	refreshTree(c.Content())
+	if ov := c.Overlays(); ov != nil {
+		refreshTree(ov.Top())
+	}
 	img := c.Capture()
 	cp := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.Draw(cp, cp.Bounds(), img, image.Point{}, draw.Src)
@@ -242,6 +243,20 @@ func relayout(o fyne.CanvasObject) {
 	}
 	o.Resize(fyne.NewSize(0, 0))
 	o.Resize(sz)
+}
+
+func refreshTree(o fyne.CanvasObject) {
+	if o == nil {
+		return
+	}
+	if c, ok := o.(*fyne.Container); ok {
+		for _, child := range c.Objects {
+			refreshTree(child)
+		}
+	}
+	if w, ok := o.(fyne.Widget); ok {
+		w.Refresh()
+	}
 }
 
 func (k *Kit) Pause() {

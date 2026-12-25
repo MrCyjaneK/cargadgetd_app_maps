@@ -93,7 +93,7 @@ github.com/hack-pad/safejs/internal/stackerr
 # github.com/jeandeaual/go-locale v0.0.0-20250612000132-0ef82f21eade
 ## explicit; go 1.18
 github.com/jeandeaual/go-locale
-# github.com/mrcyjanek/cargadgetd_sdk v0.0.0-20261111190336-3d102e5cf6b6
+# github.com/mrcyjanek/cargadgetd_sdk v0.0.0-20261225220510-e420f6c1757c
 ## explicit; go 1.27.3
 github.com/mrcyjanek/cargadgetd_sdk/cfg
 github.com/mrcyjanek/cargadgetd_sdk/fynekit

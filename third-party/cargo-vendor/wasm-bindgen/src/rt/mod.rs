@@ -10,7 +10,7 @@ use core::any::Any;
 use core::borrow::{Borrow, BorrowMut};
 #[cfg(target_feature = "atomics")]
 use core::cell::UnsafeCell;
-use core::cell::{Cell, RefCell};
+use core::cell::{Cell, LazyCell as Lazy, RefCell};
 use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
@@ -21,7 +21,6 @@ use wasm_bindgen_shared::tys::FUNCTION;
 
 use alloc::alloc::{alloc, dealloc, realloc, Layout};
 use alloc::rc::Rc;
-use once_cell::unsync::Lazy;
 
 pub extern crate alloc;
 pub extern crate core;
@@ -60,23 +59,28 @@ pub fn wbg_cast<From: IntoWasmAbi, To: FromWasmAbi>(value: From) -> To {
     // 2. Since we can't name it to associate with a specific import or
     //    export, we use a different approach. After describing the input
     //    type, this function internally calls a special import recognized
-    //    by the `wasm-bindgen` CLI tool, `__wbindgen_describe_cast`. This
-    //    imported symbol is similar to `__wbindgen_describe` in that it's
-    //    not intended to show up in the final binary but it's merely a
+    //    by the `wasm-bindgen` CLI tool, `__wbindgen_describe_generic_import`.
+    //    This imported symbol is similar to `__wbindgen_describe` in that
+    //    it's not intended to show up in the final binary but it's merely a
     //    signal for `wasm-bindgen` that marks the parent function
-    //    (`breaks_if_inlined`) as a cast descriptor.
+    //    (`breaks_if_inlined`) as a descriptor to be discovered, interpreted,
+    //    and rewritten. A cast is the degenerate case of a generic import:
+    //    the descriptor stream carries an empty (zero-length) shim key, which
+    //    the CLI recognizes as "manufacture an identity adapter" rather than
+    //    looking up JS binding metadata by key.
     //
     // Most of this doesn't actually make sense to happen at runtime! The
     // real magic happens when `wasm-bindgen` comes along and updates our
     // generated code. When `wasm-bindgen` runs it performs a few tasks:
     //
     // * First, it finds all functions that call
-    //   `__wbindgen_describe_cast`. These are all `breaks_if_inlined`
+    //   `__wbindgen_describe_generic_import`. These are all `breaks_if_inlined`
     //   defined below as the symbol isn't called anywhere else.
     // * Next, `wasm-bindgen` executes the `breaks_if_inlined`
     //   monomorphized functions, passing it dummy arguments. This will
     //   execute the function until it reaches the call to
-    //   `__wbindgen_describe_cast`, at which point the interpreter stops.
+    //   `__wbindgen_describe_generic_import`, at which point the interpreter
+    //   stops.
     // * Finally, and probably most heinously, the call to
     //   `breaks_if_inlined` is rewritten to call an otherwise globally
     //   imported function. This globally imported function will simply
@@ -92,6 +96,9 @@ pub fn wbg_cast<From: IntoWasmAbi, To: FromWasmAbi>(value: From) -> To {
         prim3: <From::Abi as WasmAbi>::Prim3,
         prim4: <From::Abi as WasmAbi>::Prim4,
     ) -> WasmRet<To::Abi> {
+        // Empty (zero-length) shim key: a cast is the degenerate generic
+        // import that the CLI turns into an identity adapter.
+        inform(0);
         inform(FUNCTION);
         inform(0);
         inform(1);
@@ -100,7 +107,17 @@ pub fn wbg_cast<From: IntoWasmAbi, To: FromWasmAbi>(value: From) -> To {
         To::describe();
         // Pass all inputs and outputs across the opaque FFI boundary to prevent
         // compiler from removing them as dead code.
-        core::ptr::read(super::__wbindgen_describe_cast(
+        //
+        // SAFETY: this is the shape `describe_generic_import` requires. We are
+        // inside `breaks_if_inlined`, which is `#[inline(never)]` and
+        // monomorphised per `(From, To)`, and this is its single call to the
+        // marker. `func` is this very function, and `prims` points at this
+        // function's own live ABI arguments, so both stay alive across the
+        // opaque boundary. The CLI rewrites this call site to the manufactured
+        // import, whose return type is exactly `To::Abi`; reading the returned
+        // pointer at `To::Abi` (via the `WasmRet<To::Abi>` return type) is
+        // therefore reading it at the one type it is valid for.
+        core::ptr::read(crate::describe::describe_generic_import(
             breaks_if_inlined::<From, To> as _,
             &(prim1, prim2, prim3, prim4) as *const _ as _,
         ) as _)
@@ -111,7 +128,7 @@ pub fn wbg_cast<From: IntoWasmAbi, To: FromWasmAbi>(value: From) -> To {
     unsafe { To::from_abi(breaks_if_inlined::<From, To>(prim1, prim2, prim3, prim4).join()) }
 }
 
-pub(crate) const JSIDX_OFFSET: u32 = 1024; // keep in sync with js/mod.rs
+pub(crate) const JSIDX_OFFSET: u32 = 1024; // keep in sync with crates/cli-support/src/lib.rs
 pub(crate) const JSIDX_UNDEFINED: u32 = JSIDX_OFFSET;
 pub(crate) const JSIDX_NULL: u32 = JSIDX_OFFSET + 1;
 pub(crate) const JSIDX_TRUE: u32 = JSIDX_OFFSET + 2;
@@ -129,13 +146,11 @@ unsafe impl<T> Send for ThreadLocalWrapper<T> {}
 /// Wrapper around [`Lazy`] adding `Send + Sync` when `atomics` is not enabled.
 pub struct LazyCell<T, F = fn() -> T>(ThreadLocalWrapper<Lazy<T, F>>);
 
-impl<T, F> LazyCell<T, F> {
+impl<T, F: FnOnce() -> T> LazyCell<T, F> {
     pub const fn new(init: F) -> LazyCell<T, F> {
         Self(ThreadLocalWrapper(Lazy::new(init)))
     }
-}
 
-impl<T, F: FnOnce() -> T> LazyCell<T, F> {
     pub fn force(this: &Self) -> &T {
         &this.0 .0
     }
@@ -145,7 +160,7 @@ impl<T> Deref for LazyCell<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        ::once_cell::unsync::Lazy::force(&self.0 .0)
+        Lazy::force(&self.0 .0)
     }
 }
 
@@ -412,6 +427,18 @@ impl<T> WasmPtr<T> {
     pub fn is_null(&self) -> bool {
         self.word.is_zero()
     }
+
+    /// The pointer `Nullable::Null` crosses as: address `1`, which no
+    /// aligned allocation can have, where the null pointer is `None`.
+    #[inline]
+    pub fn js_null() -> Self {
+        Self::from_usize(1)
+    }
+
+    #[inline]
+    pub fn is_js_null(&self) -> bool {
+        self.word.into_usize() == 1
+    }
 }
 
 impl<T> WasmAbi for WasmPtr<T> {
@@ -454,7 +481,91 @@ mod tests {
 #[cold]
 #[inline(never)]
 fn throw_null() -> ! {
-    super::throw_str("null pointer passed to rust");
+    super::throw_str(NULL_ERROR);
+}
+
+pub const NULL_ERROR: &str = "null pointer passed to rust";
+pub const BORROW_ERROR: &str =
+    "recursive use of an object detected which would lead to unsafe aliasing in rust";
+pub const OWNERSHIP_ERROR: &str = "attempted to take ownership of Rust value while it was borrowed";
+pub const WRONG_TYPE_ERROR: &str = "array contains a value of the wrong type";
+
+/// Takes the value out of an exported Rust object JS gave up its pointer to.
+/// When the object is still borrowed, the pointer's strong count is released
+/// rather than leaked, so the object is freed once the borrow ends.
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer from `Rc::into_raw` that the caller owns.
+#[inline]
+pub unsafe fn take_rust_object<T>(ptr: *mut WasmRefCell<T>) -> Result<T, &'static str> {
+    if ptr.is_null() {
+        return Err(NULL_ERROR);
+    }
+    match Rc::try_unwrap(Rc::from_raw(ptr)) {
+        Ok(cell) => Ok(cell.into_inner()),
+        Err(_) => Err(OWNERSHIP_ERROR),
+    }
+}
+
+/// Releases the pointer JS held to an exported Rust object, dropping the
+/// object in place unless a borrow still holds it, in which case it's dropped
+/// once the borrow ends. `free()` reports that as an error, while finalization
+/// and consuming a borrowed `self` accept it as `allow_delayed`.
+///
+/// # Safety
+///
+/// `ptr` must be null or a pointer from `Rc::into_raw` that the caller owns.
+#[inline]
+pub unsafe fn free_rust_object<T>(ptr: *mut WasmRefCell<T>, allow_delayed: bool) {
+    if ptr.is_null() {
+        throw_null();
+    }
+    let rc = Rc::from_raw(ptr);
+    let unique = Rc::strong_count(&rc) == 1;
+    drop(rc);
+    if !unique && !allow_delayed {
+        super::throw_str(OWNERSHIP_ERROR);
+    }
+}
+
+/// Borrows an exported Rust object for the duration of a call, holding a
+/// strong count of its own once the borrow succeeds.
+///
+/// # Safety
+///
+/// `ptr` must be null or a live pointer from `Rc::into_raw`.
+#[inline]
+pub unsafe fn borrow_rust_object<T>(ptr: *mut WasmRefCell<T>) -> Result<RcRef<T>, &'static str> {
+    if ptr.is_null() {
+        return Err(NULL_ERROR);
+    }
+    let ref_ = (*ptr).try_borrow().ok_or(BORROW_ERROR)?;
+    Rc::increment_strong_count(ptr);
+    Ok(RcRef {
+        ref_,
+        _rc: Rc::from_raw(ptr),
+    })
+}
+
+/// The mutable form of [`borrow_rust_object`].
+///
+/// # Safety
+///
+/// `ptr` must be null or a live pointer from `Rc::into_raw`.
+#[inline]
+pub unsafe fn borrow_mut_rust_object<T>(
+    ptr: *mut WasmRefCell<T>,
+) -> Result<RcRefMut<T>, &'static str> {
+    if ptr.is_null() {
+        return Err(NULL_ERROR);
+    }
+    let ref_ = (*ptr).try_borrow_mut().ok_or(BORROW_ERROR)?;
+    Rc::increment_strong_count(ptr);
+    Ok(RcRefMut {
+        ref_,
+        _rc: Rc::from_raw(ptr),
+    })
 }
 
 /// A wrapper around the `RefCell` from the standard library.
@@ -507,6 +618,17 @@ impl<T: ?Sized> WasmRefCell<T> {
             Ok(inner) => RefMut { inner },
             Err(_) => borrow_fail(),
         }
+    }
+
+    pub fn try_borrow(&self) -> Option<Ref<'_, T>> {
+        self.inner.try_borrow().ok().map(|inner| Ref { inner })
+    }
+
+    pub fn try_borrow_mut(&self) -> Option<RefMut<'_, T>> {
+        self.inner
+            .try_borrow_mut()
+            .ok()
+            .map(|inner| RefMut { inner })
     }
 
     pub fn into_inner(self) -> T
@@ -573,18 +695,12 @@ impl<T: ?Sized> BorrowMut<T> for RefMut<'_, T> {
 
 #[cfg(panic = "unwind")]
 fn borrow_fail() -> ! {
-    panic!(
-        "recursive use of an object detected which would lead to \
-		 unsafe aliasing in rust",
-    )
+    panic!("{}", BORROW_ERROR)
 }
 
 #[cfg(not(panic = "unwind"))]
 fn borrow_fail() -> ! {
-    super::throw_str(
-        "recursive use of an object detected which would lead to \
-		 unsafe aliasing in rust",
-    );
+    super::throw_str(BORROW_ERROR);
 }
 
 /// A type that encapsulates an `Rc<WasmRefCell<T>>` as well as a `Ref`
@@ -609,8 +725,16 @@ impl<T: ?Sized> UnwindSafe for RcRef<T> {}
 
 impl<T: ?Sized> RcRef<T> {
     pub fn new(rc: Rc<WasmRefCell<T>>) -> Self {
-        let ref_ = unsafe { (*Rc::as_ptr(&rc)).borrow() };
-        Self { _rc: rc, ref_ }
+        match Self::try_new(rc) {
+            Some(this) => this,
+            None => borrow_fail(),
+        }
+    }
+
+    /// Fails, dropping `rc`, if the object is mutably borrowed.
+    pub fn try_new(rc: Rc<WasmRefCell<T>>) -> Option<Self> {
+        let ref_ = unsafe { (*Rc::as_ptr(&rc)).try_borrow()? };
+        Some(Self { _rc: rc, ref_ })
     }
 }
 
@@ -642,8 +766,16 @@ pub struct RcRefMut<T: ?Sized + 'static> {
 
 impl<T: ?Sized> RcRefMut<T> {
     pub fn new(rc: Rc<WasmRefCell<T>>) -> Self {
-        let ref_ = unsafe { (*Rc::as_ptr(&rc)).borrow_mut() };
-        Self { _rc: rc, ref_ }
+        match Self::try_new(rc) {
+            Some(this) => this,
+            None => borrow_fail(),
+        }
+    }
+
+    /// Fails, dropping `rc`, if the object is borrowed.
+    pub fn try_new(rc: Rc<WasmRefCell<T>>) -> Option<Self> {
+        let ref_ = unsafe { (*Rc::as_ptr(&rc)).try_borrow_mut()? };
+        Some(Self { _rc: rc, ref_ })
     }
 }
 
@@ -795,6 +927,28 @@ static GLOBAL_EXNDATA: ThreadLocalWrapper<Cell<[u32; 2]>> = ThreadLocalWrapper(C
 
 #[no_mangle]
 pub static mut __instance_terminated: u32 = 0;
+
+/// Set in-fiber at every resume by the CLI-generated wrapper around a
+/// `#[wasm_bindgen(catch, suspending)]` import (see
+/// `cli-support/src/transforms/jspi.rs`), through
+/// `__wbindgen_jspi_set_rejected`: 0 when the awaited `Promise` fulfilled, 1
+/// when it rejected — in which case the rejection reason is the import's
+/// return value. The store happens immediately before the suspend call
+/// returns, so reading it right after is race-free even with arbitrary fiber
+/// interleaving.
+static mut JSPI_REJECTED: u32 = 0;
+
+#[no_mangle]
+pub extern "C" fn __wbindgen_jspi_set_rejected(rejected: u32) {
+    unsafe { JSPI_REJECTED = rejected }
+}
+
+/// Whether the just-returned `#[wasm_bindgen(catch, suspending)]` import
+/// call's awaited promise rejected. Used by macro-generated glue.
+#[inline]
+pub fn jspi_rejected() -> bool {
+    unsafe { JSPI_REJECTED != 0 }
+}
 
 fn no_op() {}
 
@@ -950,6 +1104,8 @@ impl<E: core::fmt::Debug> Main for &mut MainWrapper<Result<(), E>> {
         }
     }
 }
+
+pub use wasm_bindgen_shared::module_path_hash;
 
 pub const fn flat_len<T, const SIZE: usize>(slices: [&[T]; SIZE]) -> usize {
     let mut len = 0;

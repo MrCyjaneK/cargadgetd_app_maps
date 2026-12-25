@@ -1,9 +1,10 @@
+use crate::run::Project;
 use std::env;
 
 const IGNORED_LINTS: &[&str] = &["dead_code"];
 
-pub(crate) fn toml(extra_rustflags: &[&'static str]) -> toml::Value {
-    let mut rustflags = vec!["--cfg", "trybuild", "--verbose"];
+pub(crate) fn toml(project: &Project, extra_rustflags: &[&str]) -> toml::Value {
+    let mut rustflags = vec!["--cfg", "trybuild", "--verbose", "--diagnostic-width=140"];
 
     for &lint in IGNORED_LINTS {
         rustflags.push("-A");
@@ -18,7 +19,11 @@ pub(crate) fn toml(extra_rustflags: &[&'static str]) -> toml::Value {
         }
     }
 
-    rustflags.extend(extra_rustflags);
+    if project.zthreads {
+        rustflags.push("-Zthreads=1");
+    }
+
+    rustflags.extend_from_slice(extra_rustflags);
 
     toml::Value::try_from(rustflags).unwrap()
 }

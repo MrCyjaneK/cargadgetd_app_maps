@@ -1,6 +1,11 @@
 # CHANGELOG: wayland-client
 
-## Unreleased
+## 0.31.15 -- 2026-07-22
+
+Backport from `master`.
+
+#### Additions
+- Updated Wayland core protocol to 1.26
 
 ## 0.31.14-- 2026-03-30
 

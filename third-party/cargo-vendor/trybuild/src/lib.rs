@@ -227,7 +227,7 @@
 //! components = ["rust-src"]
 //! ```
 
-#![doc(html_root_url = "https://docs.rs/trybuild/1.0.122")]
+#![doc(html_root_url = "https://docs.rs/trybuild/1.0.126")]
 #![cfg_attr(not(check_cfg), allow(unexpected_cfgs))]
 #![allow(
     clippy::collapsible_if,
@@ -244,12 +244,14 @@
     clippy::module_inception,
     clippy::module_name_repetitions,
     clippy::must_use_candidate,
+    clippy::needless_bool,
     clippy::needless_lifetimes,
     clippy::needless_pass_by_value,
     clippy::non_ascii_literal,
     clippy::range_plus_one,
     clippy::similar_names,
     clippy::single_match_else,
+    clippy::struct_excessive_bools,
     clippy::test_attr_in_doctest,
     clippy::too_many_lines,
     clippy::trivially_copy_pass_by_ref,

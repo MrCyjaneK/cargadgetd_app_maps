@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.88"
 name = "trybuild"
-version = "1.0.122"
+version = "1.0.126"
 authors = ["David Tolnay <dtolnay@gmail.com>"]
 build = false
 exclude = [

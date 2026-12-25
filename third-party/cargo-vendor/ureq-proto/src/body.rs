@@ -5,7 +5,8 @@ use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
 
 use crate::Error;
 use crate::chunk::Dechunker;
-use crate::util::{Writer, compare_lowercase_ascii, log_data};
+use crate::ext::HeaderIterExt;
+use crate::util::{Writer, log_data};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct BodyWriter {
@@ -46,15 +47,6 @@ impl BodyWriter {
         BodyWriter {
             mode: SenderMode::Sized(size),
             ended: false,
-        }
-    }
-
-    #[cfg(feature = "server")]
-    pub fn body_mode(&self) -> BodyMode {
-        match self.mode {
-            SenderMode::None => BodyMode::NoBody,
-            SenderMode::Sized(n) => BodyMode::LengthDelimited(n),
-            SenderMode::Chunked => BodyMode::Chunked,
         }
     }
 
@@ -306,7 +298,7 @@ impl BodyReader {
         let body_mode_defined = header_defined.body_mode() != BodyMode::CloseDelimited;
 
         // Are we allowed to receive a body?
-        let body_allowed = response_body_allowed(method, status_code, header_defined.body_mode());
+        let body_allowed = response_body_allowed(method, status_code);
 
         if body_mode_defined && (body_allowed || force_recv) {
             // Response contains a body header (even Content-Length: 0)
@@ -324,18 +316,7 @@ impl BodyReader {
     fn header_defined(http10: bool, headers: &HeaderMap) -> Result<Option<Self>, Error> {
         let content_length = parse_content_length(headers.get_all(header::CONTENT_LENGTH).iter())?;
 
-        let mut chunked = false;
-
-        if let Some(value) = headers
-            .get(header::TRANSFER_ENCODING)
-            .and_then(|v| v.to_str().ok())
-        {
-            // Header can repeat, stop looking if we found "chunked"
-            chunked = value
-                .split(',')
-                .map(|v| v.trim())
-                .any(|v| compare_lowercase_ascii(v, "chunked"));
-        }
+        let chunked = headers.iter().has(header::TRANSFER_ENCODING, "chunked");
 
         if chunked && !http10 {
             // https://datatracker.ietf.org/doc/html/rfc2616#section-4.4
@@ -468,14 +449,9 @@ impl BodyReader {
 /// A request is allowed to have a body based solely upon it's method. A response,
 /// however, requires a number of factors to be examined. This function checks these
 /// factors.
-pub fn response_body_allowed(method: &Method, status_code: u16, body_mode: BodyMode) -> bool {
+pub fn response_body_allowed(method: &Method, status_code: u16) -> bool {
     let is_success = (200..=299).contains(&status_code);
     let is_informational = (100..=199).contains(&status_code);
-    let is_redirect = (300..=399).contains(&status_code) && status_code != 304;
-
-    // Implicitly we know that CloseDelimited means no header indicated that
-    // there was a body.
-    let has_body_header = body_mode != BodyMode::CloseDelimited;
 
     // https://datatracker.ietf.org/doc/html/rfc2616#section-4.3
     // All responses to the HEAD request method
@@ -488,10 +464,7 @@ pub fn response_body_allowed(method: &Method, status_code: u16, body_mode: BodyM
             // All 1xx (informational), 204 (no content), and 304 (not modified) responses
             // MUST NOT include a message-body.
             is_informational ||
-            matches!(status_code, 204 | 304) ||
-            // Surprisingly, redirects may have a body. Whether they do we need to
-            // check the existence of content-length or transfer-encoding headers.
-            is_redirect && !has_body_header;
+            matches!(status_code, 204 | 304);
 
     !body_not_allowed
 }
@@ -649,5 +622,41 @@ mod test {
         assert_eq!(calculate_max_input(10257), 10241);
         assert_eq!(calculate_max_input(10258), 10242);
         assert_eq!(calculate_max_input(10259), 10243);
+    }
+}
+
+#[cfg(test)]
+mod transfer_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn readers_detect_chunked_in_lists_and_repeated_headers() {
+        for values in [
+            vec!["gzip, chunked"],
+            vec!["chunked, gzip"],
+            vec!["gzip", " ChUnKeD "],
+        ] {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append(
+                    header::TRANSFER_ENCODING,
+                    HeaderValue::from_str(value).unwrap(),
+                );
+            }
+            #[cfg(feature = "server")]
+            assert_eq!(
+                BodyReader::for_request(false, &Method::POST, false, &headers)
+                    .unwrap()
+                    .body_mode(),
+                BodyMode::Chunked
+            );
+            #[cfg(feature = "client")]
+            assert_eq!(
+                BodyReader::for_response(false, &Method::GET, 200, false, &headers)
+                    .unwrap()
+                    .body_mode(),
+                BodyMode::Chunked
+            );
+        }
     }
 }

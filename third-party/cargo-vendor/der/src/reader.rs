@@ -4,7 +4,6 @@
 pub(crate) mod pem;
 pub(crate) mod slice;
 
-#[cfg(feature = "pem")]
 mod position;
 
 use crate::{
@@ -17,6 +16,9 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "ber")]
 use crate::length::indefinite::read_eoc;
+
+/// Maximum nesting depth for readers and BER indefinite-length scanning.
+pub(crate) const MAX_NESTING_DEPTH: usize = 64;
 
 /// Reader trait which reads DER-encoded input.
 pub trait Reader<'r>: Clone {

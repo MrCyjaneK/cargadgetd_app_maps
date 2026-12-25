@@ -12,7 +12,7 @@
 
 use crate::{
     Decode, DecodeValue, DerOrd, Encode, EncodeValue, Error, ErrorKind, FixedTag, Header, Length,
-    Reader, Tag, ValueOrd, Writer, ord::iter_cmp,
+    Reader, SliceReader, Tag, ValueOrd, Writer, ord::iter_cmp, ord::iter_cmp_owned,
 };
 use core::cmp::Ordering;
 
@@ -35,6 +35,28 @@ where
     inner: heapless::Vec<T, N>,
 }
 
+// Inner reference of a SetOfRef
+//
+// An internal reference can either be bytes when constructed during decoding
+// or a slice of items of the generic type T.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+enum InnerRef<'a, T> {
+    BytesRef(&'a [u8], usize),
+    ObjectsRef(&'a [T]),
+}
+
+/// ASN.1 `SET OF` with a reference to an array.
+///
+/// This type implements a viewer in a `SET OF` type
+/// and does not depend on `alloc` support.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct SetOfRef<'a, T>
+where
+    T: DerOrd,
+{
+    inner: InnerRef<'a, T>,
+}
+
 #[cfg(feature = "heapless")]
 impl<T, const N: usize> SetOf<T, N>
 where
@@ -51,9 +73,8 @@ where
     /// Insert an item into this [`SetOf`].
     ///
     /// # Errors
-    /// If there's a duplicate or sorting error.
+    /// If there's a sorting error.
     pub fn insert(&mut self, item: T) -> Result<(), Error> {
-        check_duplicate(&item, self.iter())?;
         self.try_push(item)?;
         der_sort(self.inner.as_mut())
     }
@@ -125,6 +146,94 @@ where
     }
 }
 
+impl<'a, T> SetOfRef<'a, T>
+where
+    T: Decode<'a> + 'a,
+    T: Clone + DerOrd,
+{
+    /// Creates a [`SetOfRef`] by parsing the *contents* of a DER-encoded `SET OF` —
+    /// that is, the raw bytes after the tag and length bytes have been stripped.
+    fn from_bytes(v: &'a [u8]) -> Result<Self, T::Error> {
+        // Cache len for .iter() calls
+        let mut iter_len = 0;
+
+        // Make sure we can decode valid objects from the bytes
+        let mut reader = SliceReader::new(v)?;
+
+        // Remember last item to check ordering
+        let mut last_item: Option<T> = None;
+
+        while !reader.is_finished() {
+            let item = T::decode(&mut reader)?;
+
+            if let Some(last_item) = last_item {
+                check_der_ordering(&last_item, &item)?;
+            }
+            last_item = Some(item);
+            iter_len += 1;
+        }
+
+        // Generate the set as a byte reference
+        Ok(Self {
+            inner: InnerRef::BytesRef(v, iter_len),
+        })
+    }
+
+    /// Get the nth element from this [`SetOfRef`].
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<T>
+    where
+        T: Decode<'a> + 'a,
+        T: Clone,
+    {
+        self.iter().nth(index)
+    }
+
+    /// Iterate over the elements of this [`SetOfRef`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if the inner byte slice contains invalid data that cannot be
+    /// parsed by [`SliceReader`].
+    #[must_use]
+    pub fn iter(&self) -> SetOfRefIter<'a, T>
+    where
+        T: Decode<'a> + 'a,
+    {
+        match self.inner {
+            InnerRef::BytesRef(inner, length) => SetOfRefIter {
+                inner: InnerIterRef::<'a, T>::BytesRef(
+                    SliceReader::new(inner).expect("Invalid data"),
+                ),
+                length,
+            },
+            InnerRef::ObjectsRef(inner) => SetOfRefIter {
+                inner: InnerIterRef::<'a, T>::ObjectsRef(inner),
+                length: inner.len(),
+            },
+        }
+    }
+
+    /// Is this [`SetOfRef`] empty?
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self.inner {
+            InnerRef::BytesRef(inner, _) => inner.is_empty(),
+            InnerRef::ObjectsRef(inner) => inner.is_empty(),
+        }
+    }
+
+    /// Number of elements in this [`SetOfRef`].
+    #[must_use]
+    pub fn len(&self) -> usize
+    where
+        T: Decode<'a> + 'a,
+        T: Clone,
+    {
+        self.iter().len()
+    }
+}
+
 #[cfg(feature = "heapless")]
 impl<T, const N: usize> Default for SetOf<T, N>
 where
@@ -158,6 +267,19 @@ where
     }
 }
 
+impl<'a, T> DecodeValue<'a> for SetOfRef<'a, T>
+where
+    T: Clone,
+    T: Decode<'a> + DerOrd,
+{
+    type Error = T::Error;
+
+    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> Result<Self, Self::Error> {
+        let inner_slice: &'a [u8] = reader.read_slice(header.length())?;
+        SetOfRef::<'a, T>::from_bytes(inner_slice)
+    }
+}
+
 #[cfg(feature = "heapless")]
 impl<T, const N: usize> EncodeValue for SetOf<T, N>
 where
@@ -177,8 +299,34 @@ where
     }
 }
 
+impl<'a, T> EncodeValue for SetOfRef<'a, T>
+where
+    T: Decode<'a> + Encode + DerOrd,
+    T: Clone,
+{
+    fn value_len(&self) -> Result<Length, Error> {
+        self.iter()
+            .try_fold(Length::ZERO, |len, elem| len + elem.encoded_len()?)
+    }
+
+    fn encode_value(&self, writer: &mut impl Writer) -> Result<(), Error> {
+        for elem in self.iter() {
+            elem.encode(writer)?;
+        }
+
+        Ok(())
+    }
+}
+
 #[cfg(feature = "heapless")]
 impl<T, const N: usize> FixedTag for SetOf<T, N>
+where
+    T: DerOrd,
+{
+    const TAG: Tag = Tag::Set;
+}
+
+impl<'a, T> FixedTag for SetOfRef<'a, T>
 where
     T: DerOrd,
 {
@@ -205,6 +353,31 @@ where
     }
 }
 
+impl<'a, T> TryFrom<&'a [T]> for SetOfRef<'a, T>
+where
+    T: DerOrd,
+{
+    type Error = Error;
+
+    fn try_from(arr: &'a [T]) -> Result<SetOfRef<'a, T>, Error> {
+        arr.iter()
+            .is_sorted_by(|&a, &b| check_der_ordering(a, b).is_ok())
+            .then_some(SetOfRef {
+                inner: InnerRef::ObjectsRef(arr),
+            })
+            .ok_or_else(|| Error::from_kind(ErrorKind::SetOrdering))
+    }
+}
+
+impl<'a, T> From<&SetOfRef<'a, T>> for SetOfRef<'a, T>
+where
+    T: Clone + DerOrd,
+{
+    fn from(value: &SetOfRef<'a, T>) -> SetOfRef<'a, T> {
+        value.clone()
+    }
+}
+
 #[cfg(feature = "heapless")]
 impl<T, const N: usize> ValueOrd for SetOf<T, N>
 where
@@ -212,6 +385,16 @@ where
 {
     fn value_cmp(&self, other: &Self) -> Result<Ordering, Error> {
         iter_cmp(self.iter(), other.iter())
+    }
+}
+
+impl<'a, T> ValueOrd for SetOfRef<'a, T>
+where
+    T: Decode<'a> + DerOrd + 'a,
+    T: Clone,
+{
+    fn value_cmp(&self, other: &Self) -> Result<Ordering, Error> {
+        iter_cmp_owned(self.iter(), other.iter())
     }
 }
 
@@ -235,6 +418,67 @@ impl<'a, T: 'a> Iterator for SetOfIter<'a, T> {
 }
 
 impl<'a, T: 'a> ExactSizeIterator for SetOfIter<'a, T> {}
+
+// Inner reference of a SetOfRefIter
+//
+// An internal reference can either be a slice reader when constructed during decoding
+// or a slice of items of the generic type T.
+#[derive(Clone, Debug)]
+enum InnerIterRef<'a, T> {
+    BytesRef(SliceReader<'a>),
+    ObjectsRef(&'a [T]),
+}
+
+/// Iterator over the elements of an [`SetOfRef`].
+#[derive(Clone, Debug)]
+pub struct SetOfRefIter<'a, T>
+where
+    T: Decode<'a>,
+{
+    /// Inner iterator.
+    inner: InnerIterRef<'a, T>,
+    length: usize,
+}
+
+impl<'a, T> Iterator for SetOfRefIter<'a, T>
+where
+    T: Decode<'a> + 'a,
+    T: Clone,
+{
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        match &mut self.inner {
+            InnerIterRef::BytesRef(inner_reader) => {
+                if inner_reader.is_finished() {
+                    return None;
+                }
+
+                let next_val = T::decode(inner_reader).ok()?;
+                self.length -= 1;
+                Some(next_val)
+            }
+            InnerIterRef::ObjectsRef(inner_slice) => {
+                let next_val = inner_slice.first()?;
+                self.inner = InnerIterRef::ObjectsRef(&inner_slice[1..]);
+                self.length -= 1;
+
+                Some(next_val.clone())
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.length, Some(self.length))
+    }
+}
+
+impl<'a, T> ExactSizeIterator for SetOfRefIter<'a, T>
+where
+    T: Decode<'a> + 'a,
+    T: Clone,
+{
+}
 
 /// ASN.1 `SET OF` backed by a [`Vec`].
 ///
@@ -304,9 +548,8 @@ where
     /// Insert an item into this [`SetOfVec`]. Must be unique.
     ///
     /// # Errors
-    /// If `item` is a duplicate or a sorting error occurred.
+    /// If a sorting error occurred.
     pub fn insert(&mut self, item: T) -> Result<(), Error> {
-        check_duplicate(&item, self.iter())?;
         self.inner.push(item);
         der_sort(&mut self.inner)
     }
@@ -488,70 +731,96 @@ where
     }
 }
 
-/// Check if the given item is a duplicate, given an iterator over sorted items (which we can
-/// short-circuit once we hit `Ordering::Less`.
-fn check_duplicate<'a, T, I>(item: &T, iter: I) -> Result<(), Error>
-where
-    T: DerOrd + 'a,
-    I: Iterator<Item = &'a T>,
-{
-    for item2 in iter {
-        match item.der_cmp(item2)? {
-            Ordering::Less => return Ok(()), // all remaining items are greater
-            Ordering::Equal => return Err(ErrorKind::SetDuplicate.into()),
-            Ordering::Greater => continue,
-        }
+/// Ensure set elements are lexicographically ordered using [`DerOrd`].
+fn check_der_ordering<T: DerOrd>(a: &T, b: &T) -> Result<(), Error> {
+    if a.der_cmp(b)? == Ordering::Greater {
+        return Err(ErrorKind::SetOrdering.into());
     }
 
     Ok(())
-}
-
-/// Ensure set elements are lexicographically ordered using [`DerOrd`].
-fn check_der_ordering<T: DerOrd>(a: &T, b: &T) -> Result<(), Error> {
-    match a.der_cmp(b)? {
-        Ordering::Less => Ok(()),
-        Ordering::Equal => Err(ErrorKind::SetDuplicate.into()),
-        Ordering::Greater => Err(ErrorKind::SetOrdering.into()),
-    }
 }
 
 /// Sort a mut slice according to its [`DerOrd`], returning any errors which
 /// might occur during the comparison.
 ///
-/// The algorithm is insertion sort, which should perform well when the input
-/// is mostly sorted to begin with.
+/// Uses [`slice::sort_unstable_by`] (an O(n log n) introsort) rather than the
+/// stable [`slice::sort_by`] because the latter requires `alloc`, while this
+/// function must also work on heapless `no_std` targets where only `core` is
+/// available. Sorting unstably is fine here: two elements that compare
+/// [`Ordering::Equal`] under [`DerOrd`] have identical DER encodings, so their
+/// relative order does not affect the serialized output.
 ///
-/// This function is used rather than Rust's built-in `[T]::sort_by` in order
-/// to support heapless `no_std` targets as well as to enable bubbling up
-/// sorting errors.
-#[allow(clippy::arithmetic_side_effects)]
+/// A previous implementation used a hand-rolled insertion sort. On adversarial
+/// reverse-sorted input that degrades to O(n^2), which let a crafted `SET OF`
+/// turn a single decode into a quadratic-time denial of service (see
+/// <https://github.com/RustCrypto/formats/issues/2319>).
+///
+/// `DerOrd::der_cmp` is fallible. Since the standard sort comparator must
+/// return [`Ordering`] rather than a `Result`, the first comparison error is
+/// captured and returned after the sort completes; on error the slice is left
+/// in an unspecified (but valid) order.
 fn der_sort<T: DerOrd>(slice: &mut [T]) -> Result<(), Error> {
-    for i in 0..slice.len() {
-        let mut j = i;
+    let mut first_err: Option<Error> = None;
 
-        while j > 0 {
-            match slice[j - 1].der_cmp(&slice[j])? {
-                Ordering::Less => break,
-                Ordering::Equal => return Err(ErrorKind::SetDuplicate.into()),
-                Ordering::Greater => {
-                    slice.swap(j - 1, j);
-                    j -= 1;
-                }
-            }
+    slice.sort_unstable_by(|a, b| {
+        a.der_cmp(b).unwrap_or_else(|err| {
+            first_err.get_or_insert(err);
+            Ordering::Equal
+        })
+    });
+
+    first_err.map_or(Ok(()), Err)
+}
+
+#[cfg(feature = "alloc")]
+mod allocating {
+    use super::*;
+    use crate::referenced::*;
+
+    impl<'a, T> RefToOwned<'a> for SetOfRef<'a, T>
+    where
+        T: Decode<'a> + EncodeValue + 'a,
+        T: DerOrd + FixedTag,
+        T: Clone,
+    {
+        type Owned = SetOfVec<T>;
+        fn ref_to_owned(&self) -> Self::Owned {
+            SetOfVec::from_iter(self.iter()).expect("SetOfVec: Could not sort inner slice")
         }
     }
 
-    Ok(())
+    impl<T> OwnedToRef for SetOfVec<T>
+    where
+        T: Encode,
+        T: DerOrd,
+    {
+        type Borrowed<'a>
+            = SetOfRef<'a, T>
+        where
+            T: 'a;
+
+        fn owned_to_ref(&self) -> Self::Borrowed<'_> {
+            SetOfRef::<T>::try_from(self.inner.as_slice()).expect("Unsorted slice")
+        }
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    use crate::{ErrorKind, Tag, asn1::OctetStringRef};
     #[cfg(feature = "alloc")]
-    use super::SetOfVec;
-    use crate::ErrorKind;
+    use {
+        super::SetOfVec,
+        crate::{Decode, Encode, EncodeValue, SliceWriter},
+        alloc::vec,
+    };
+
     #[cfg(feature = "heapless")]
-    use {super::SetOf, crate::DerOrd};
+    use super::SetOf;
+    #[cfg(any(feature = "alloc", feature = "heapless"))]
+    use {super::SetOfRef, crate::DerOrd};
 
     #[cfg(feature = "heapless")]
     #[test]
@@ -560,13 +829,22 @@ mod tests {
         setof.insert(42).unwrap();
         assert_eq!(setof.len(), 1);
         assert_eq!(*setof.iter().next().unwrap(), 42);
+    }
 
-        // Ensure duplicates are disallowed
-        assert_eq!(
-            setof.insert(42).unwrap_err().kind(),
-            ErrorKind::SetDuplicate
-        );
+    #[cfg(feature = "heapless")]
+    #[test]
+    fn setof_insert_duplicate() {
+        let mut setof = SetOf::<u8, 10>::new();
+        setof.insert(42).unwrap();
         assert_eq!(setof.len(), 1);
+
+        setof.insert(42).unwrap();
+
+        let mut iter = setof.iter();
+
+        assert_eq!(setof.len(), 2);
+        assert_eq!(*iter.next().unwrap(), 42);
+        assert_eq!(*iter.next().unwrap(), 42);
     }
 
     #[cfg(feature = "heapless")]
@@ -575,14 +853,6 @@ mod tests {
         let arr = [3u16, 2, 1, 65535, 0];
         let set = SetOf::try_from(arr).unwrap();
         assert!(set.iter().copied().eq([0, 1, 2, 3, 65535]));
-    }
-
-    #[cfg(feature = "heapless")]
-    #[test]
-    fn setof_tryfrom_array_reject_duplicates() {
-        let arr = [1u16, 1];
-        let err = SetOf::try_from(arr).err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::SetDuplicate);
     }
 
     #[cfg(feature = "heapless")]
@@ -597,20 +867,92 @@ mod tests {
         assert_eq!(set1.der_cmp(&set2), Ok(Ordering::Greater));
     }
 
+    #[test]
+    fn setofref_tryfrom_array() {
+        let arr = [0u16, 1, 2, 3, 65535];
+        let set = SetOfRef::try_from(arr.as_ref()).unwrap();
+        assert!(set.iter().eq([0, 1, 2, 3, 65535]));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn setofref_tryfrom_der() {
+        let arr = SetOfVec::try_from([0u16, 1, 2, 3, 65535])
+            .unwrap()
+            .to_der()
+            .unwrap();
+        let set = SetOfRef::<u16>::from_der(arr.as_ref()).unwrap();
+        assert!(set.iter().eq([0, 1, 2, 3, 65535]));
+    }
+
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn setofref_tryfrom_bytes() {
+        let arr = SetOfVec::try_from([0u16, 1, 2, 3, 65535]).unwrap();
+
+        let mut encoded = vec![0u8; arr.value_len().unwrap().try_into().unwrap()];
+        let mut writer = SliceWriter::new(&mut encoded);
+        arr.encode_value(&mut writer).unwrap();
+
+        let decoded = SetOfRef::<u16>::from_bytes(writer.finish().unwrap()).unwrap();
+
+        assert!(decoded.iter().eq([0, 1, 2, 3, 65535]));
+    }
+
+    #[test]
+    fn setofref_tryfrom_array_reject_unsorted() {
+        let arr = [3u16, 2, 1, 65535, 0];
+        let err = SetOfRef::try_from(arr.as_ref()).err().unwrap();
+        assert_eq!(err.kind(), ErrorKind::SetOrdering);
+    }
+
+    #[test]
+    fn setofref_tryfrom_array_allow_duplicates() {
+        let arr = [1u16, 1];
+        let set = SetOfRef::try_from(arr.as_ref()).unwrap();
+        assert!(set.iter().eq([1, 1]));
+    }
+
+    #[test]
+    fn setofref_valueord_value_cmp() {
+        use core::cmp::Ordering;
+
+        let arr1 = [0u16, 1, 2, 3, 5];
+        let arr2 = [0u16, 1, 2, 3, 4];
+        let set1 = SetOfRef::try_from(arr1.as_ref()).unwrap();
+        let set2 = SetOfRef::try_from(arr2.as_ref()).unwrap();
+        assert_eq!(set1.der_cmp(&set2), Ok(Ordering::Greater));
+    }
+
+    #[test]
+    fn setofref_from_bytes_should_return_decode_error() {
+        let inner_slice = [0x04, 0x00, 0x05, 0x00];
+        let result = SetOfRef::<'_, &OctetStringRef>::from_bytes(&inner_slice);
+
+        assert_eq!(
+            result,
+            Err(ErrorKind::TagUnexpected {
+                expected: Some(Tag::OctetString),
+                actual: Tag::Null
+            }
+            .into())
+        );
+    }
+
     #[cfg(feature = "alloc")]
     #[test]
     fn setofvec_insert() {
         let mut setof = SetOfVec::new();
         setof.insert(42).unwrap();
         assert_eq!(setof.len(), 1);
-        assert_eq!(*setof.iter().next().unwrap(), 42);
 
-        // Ensure duplicates are disallowed
-        assert_eq!(
-            setof.insert(42).unwrap_err().kind(),
-            ErrorKind::SetDuplicate
-        );
-        assert_eq!(setof.len(), 1);
+        setof.insert(46).unwrap();
+
+        let mut iter = setof.iter();
+
+        assert_eq!(setof.len(), 2);
+        assert_eq!(*iter.next().unwrap(), 42);
+        assert_eq!(*iter.next().unwrap(), 46);
     }
 
     #[cfg(feature = "alloc")]
@@ -631,9 +973,144 @@ mod tests {
 
     #[cfg(feature = "alloc")]
     #[test]
-    fn setofvec_tryfrom_vec_reject_duplicates() {
+    fn setofvec_tryfrom_vec_allow_duplicates() {
         let vec = vec![1u16, 1];
-        let err = SetOfVec::try_from(vec).err().unwrap();
-        assert_eq!(err.kind(), ErrorKind::SetDuplicate);
+        let set = SetOfVec::try_from(vec).unwrap();
+        assert_eq!(set.as_ref(), &[1, 1]);
+    }
+
+    // Regression tests for #2319: `der_sort` was a hand-rolled O(n^2) insertion
+    // sort, which a crafted reverse-sorted `SET OF` could exploit for a
+    // quadratic-time denial of service. The fix swaps in `sort_unstable_by`
+    // (O(n log n)). These tests pin the externally observable contract so the
+    // algorithm swap cannot silently change behavior: the resulting order, the
+    // DER `SET OF` ordering invariant, and duplicate preservation.
+
+    #[cfg(feature = "alloc")]
+    use alloc::vec::Vec;
+
+    /// Reference implementation: the original insertion sort that `der_sort`
+    /// replaced. Used to confirm the new sort yields a byte-identical ordering.
+    #[cfg(feature = "alloc")]
+    fn insertion_sort_reference<T: DerOrd>(slice: &mut [T]) {
+        for i in 0..slice.len() {
+            let mut j = i;
+            while j > 0 {
+                if slice[j - 1].der_cmp(&slice[j]).unwrap() == core::cmp::Ordering::Greater {
+                    slice.swap(j - 1, j);
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Assert the slice obeys the DER `SET OF` ordering invariant: each element
+    /// is less-than-or-equal to its successor under `DerOrd`. Equal neighbors
+    /// (duplicates / encoding ties) are allowed, matching the decoder.
+    #[cfg(feature = "alloc")]
+    fn assert_der_sorted<T: DerOrd>(slice: &[T]) {
+        for pair in slice.windows(2) {
+            assert_ne!(
+                pair[0].der_cmp(&pair[1]).unwrap(),
+                core::cmp::Ordering::Greater,
+                "der_sort left an out-of-order pair"
+            );
+        }
+    }
+
+    /// A small deterministic LCG so the test is reproducible without a `rand`
+    /// dependency (the crate has none in dev-deps for this path).
+    #[cfg(feature = "alloc")]
+    fn lcg_next(state: &mut u64) -> u16 {
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        // Intentionally take the low 16 bits of the high word as the output;
+        // the mask makes the truncation explicit rather than a lossy `as` cast.
+        ((*state >> 33) & 0xFFFF) as u16
+    }
+
+    /// The fix must not change which ordering `der_sort` produces. Cross-check
+    /// it against the original insertion sort on many inputs: fully randomized
+    /// (with intentional duplicates from a narrow value range), the adversarial
+    /// reverse-sorted case from the issue, already-sorted, and constant.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn der_sort_matches_reference_ordering() {
+        let mut rng_state = 0x2319_u64;
+
+        // Randomized inputs of varied sizes. The narrow value range forces
+        // frequent duplicates so duplicate handling is exercised.
+        for &len in &[0usize, 1, 2, 5, 17, 64, 257, 1000] {
+            let original: Vec<u16> = (0..len).map(|_| lcg_next(&mut rng_state) % 50).collect();
+
+            let mut via_new = original.clone();
+            super::der_sort(&mut via_new).unwrap();
+
+            let mut via_reference = original.clone();
+            insertion_sort_reference(&mut via_reference);
+
+            assert_eq!(via_new, via_reference, "ordering diverged at len={len}");
+            assert_der_sorted(&via_new);
+            // Multiset is preserved (nothing dropped or duplicated by the sort).
+            let mut a = original.clone();
+            let mut b = via_new.clone();
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a, b, "der_sort changed the multiset at len={len}");
+        }
+
+        // Adversarial worst case for insertion sort: strictly reverse-sorted.
+        let reversed: Vec<u16> = (0..2000u16).rev().collect();
+        let mut via_new = reversed.clone();
+        super::der_sort(&mut via_new).unwrap();
+        let mut via_reference = reversed;
+        insertion_sort_reference(&mut via_reference);
+        assert_eq!(via_new, via_reference);
+        assert_der_sorted(&via_new);
+        assert!(via_new.iter().copied().eq(0..2000u16));
+    }
+
+    /// Decoding a large reverse-sorted DER `SET OF` must succeed, sort
+    /// correctly, and re-encode to canonical (sorted) DER. This is the decode
+    /// path that the `DoS` in #2319 targeted. With the O(n^2) sort this input
+    /// took seconds; with O(n log n) it is effectively instant, but the
+    /// assertion here is on correctness, not timing.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn setofvec_decodes_large_reverse_sorted_der() {
+        // Build non-canonical (reverse-sorted) DER for a SET OF INTEGER.
+        let n = 4000u16;
+        let elements: Vec<u16> = (0..n).rev().collect();
+
+        let mut encoded = elements.to_der().unwrap();
+        // Trick: change SEQUENCE tag 0x30 to SET 0x31
+        encoded[0] = 0x31;
+
+        // Decoder accepts the non-canonical input and sorts it at decode time.
+        let set = SetOfVec::<u16>::from_der(&encoded).unwrap();
+        assert_eq!(set.len(), n as usize);
+        assert!(set.iter().copied().eq(0..n));
+        assert_der_sorted(set.as_ref());
+
+        // Re-encoding yields canonical (sorted) DER, distinct from the input.
+        let reencoded = set.to_der().unwrap();
+        assert_ne!(reencoded, encoded, "expected canonicalization on re-encode");
+        // And the canonical form round-trips unchanged.
+        let reparsed = SetOfVec::<u16>::from_der(&reencoded).unwrap();
+        assert!(reparsed.iter().copied().eq(0..n));
+    }
+
+    /// Duplicate elements (allowed since #2272) must survive the sort: equal
+    /// encodings are kept, not deduplicated, and end up adjacent.
+    #[cfg(feature = "alloc")]
+    #[test]
+    fn der_sort_preserves_duplicates() {
+        let vec = vec![5u16, 1, 5, 1, 3, 1, 5];
+        let set = SetOfVec::try_from(vec).unwrap();
+        assert_eq!(set.as_ref(), &[1, 1, 1, 3, 5, 5, 5]);
+        assert_eq!(set.len(), 7);
     }
 }

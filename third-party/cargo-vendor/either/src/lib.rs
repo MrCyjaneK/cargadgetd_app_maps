@@ -294,6 +294,56 @@ impl<L, R> Either<L, R> {
         }
     }
 
+    /// Returns `true` if the value is [`Left`], or value is [`Right`] and the value inside of it matches a predicate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use either::*;
+    ///
+    /// let left: Either<i32, i32> = Left(0);
+    /// let right2: Either<i32, i32> = Right(2);
+    /// let right0: Either<i32, i32> = Right(0);
+    ///
+    /// assert_eq!(left.is_left_or(|n| n > 1),   true);
+    /// assert_eq!(right2.is_left_or(|n| n > 1), true);
+    /// assert_eq!(right0.is_left_or(|n| n > 1), false);
+    /// ```
+    pub fn is_left_or<F>(self, f: F) -> bool
+    where
+        F: FnOnce(R) -> bool,
+    {
+        match self {
+            Left(_) => true,
+            Right(right) => f(right),
+        }
+    }
+
+    /// Returns `true` if the value is [`Right`], or value is [`Left`] and the value inside of it matches a predicate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use either::*;
+    ///
+    /// let right: Either<i32, i32> = Right(0);
+    /// let left2: Either<i32, i32> = Left(2);
+    /// let left0: Either<i32, i32> = Left(0);
+    ///
+    /// assert_eq!(right.is_right_or(|n| n > 1), true);
+    /// assert_eq!(left2.is_right_or(|n| n > 1), true);
+    /// assert_eq!(left0.is_right_or(|n| n > 1), false);
+    /// ```
+    pub fn is_right_or<F>(self, f: F) -> bool
+    where
+        F: FnOnce(L) -> bool,
+    {
+        match self {
+            Left(left) => f(left),
+            Right(_) => true,
+        }
+    }
+
     /// Return true if the value is the `Right` variant.
     ///
     /// ```
@@ -1634,15 +1684,23 @@ where
     }
 }
 
-impl<L, R> fmt::Display for Either<L, R>
-where
-    L: fmt::Display,
-    R: fmt::Display,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for_both!(self, inner => inner.fmt(f))
+macro_rules! impl_fmt_traits {
+    ($($trait:ident),*) => {
+        $(
+            impl <L, R> fmt::$trait for Either<L, R>
+            where
+                L: fmt::$trait,
+                R: fmt::$trait,
+            {
+                fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    for_both!(self, inner => fmt::$trait::fmt(inner, f))
+                }
+            }
+        )*
     }
 }
+
+impl_fmt_traits!(Binary, Display, LowerExp, LowerHex, Octal, Pointer, UpperExp, UpperHex);
 
 impl<L, R> fmt::Write for Either<L, R>
 where
@@ -1698,6 +1756,31 @@ fn deref() {
     fn is_str(_: &str) {}
     let value: Either<String, &str> = Left(String::from("test"));
     is_str(&value);
+}
+
+#[test]
+fn fmt_traits() {
+    use std::format;
+
+    let value: Either<u32, i32> = Left(0xC0DE);
+    // fmt::Binary
+    assert_eq!("1100000011011110", format!("{value:b}"));
+    // fmt::Display
+    assert_eq!("49374", format!("{value}"));
+    // fmt::LowerExp
+    assert_eq!("4.9374e4", format!("{value:e}"));
+    // fmt::LowerHex
+    assert_eq!("c0de", format!("{value:x}"));
+    // fmt::Octal
+    assert_eq!("140336", format!("{value:o}"));
+    // fmt::UpperExp
+    assert_eq!("4.9374E4", format!("{value:E}"));
+    // fmt::UpperHex
+    assert_eq!("C0DE", format!("{value:X}"));
+
+    // fmt::Pointer
+    let pointer: Either<*const u32, &mut i32> = Left(std::ptr::null());
+    assert_eq!("0x0", format!("{pointer:p}"));
 }
 
 #[test]

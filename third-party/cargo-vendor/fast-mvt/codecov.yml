@@ -1,0 +1,11 @@
+codecov:
+  require_ci_to_pass: false
+
+ignore:
+  - "src/generated/**"
+  - "examples/codegen.rs"
+
+coverage:
+  status:
+    patch: off
+    project: off

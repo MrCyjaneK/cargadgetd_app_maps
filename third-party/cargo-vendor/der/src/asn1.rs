@@ -36,13 +36,13 @@ mod videotex_string;
 pub use self::{
     any::AnyRef,
     application::{Application, ApplicationRef},
-    bit_string::{BitStringIter, BitStringRef},
+    bit_string::{AsBitStringRef, BitStringIter, BitStringRef},
     choice::Choice,
     context_specific::{ContextSpecific, ContextSpecificRef},
     general_string::GeneralStringRef,
     generalized_time::GeneralizedTime,
     ia5_string::Ia5StringRef,
-    integer::{int::IntRef, uint::UintRef},
+    integer::{AsIntRef, AsUintRef, int::IntRef, uint::UintRef},
     null::Null,
     octet_string::OctetStringRef,
     printable_string::PrintableStringRef,
@@ -74,7 +74,7 @@ pub use self::{
 };
 
 #[cfg(any(feature = "alloc", feature = "heapless"))]
-pub use set_of::SetOfIter;
+pub use set_of::{SetOfIter, SetOfRef};
 
 #[cfg(feature = "oid")]
 pub use const_oid::ObjectIdentifier;

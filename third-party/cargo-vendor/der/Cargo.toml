@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "der"
-version = "0.8.0"
+version = "0.8.3"
 authors = ["RustCrypto Developers"]
 build = false
 autolib = false
@@ -57,6 +57,7 @@ rustdoc-args = [
 alloc = ["zeroize?/alloc"]
 arbitrary = [
     "dep:arbitrary",
+    "dep:derive_arbitrary",
     "const-oid?/arbitrary",
     "std",
 ]
@@ -80,6 +81,10 @@ name = "der"
 path = "src/lib.rs"
 
 [[test]]
+name = "ber"
+path = "tests/ber.rs"
+
+[[test]]
 name = "datetime"
 path = "tests/datetime.rs"
 
@@ -92,6 +97,14 @@ name = "derive_no_alloc"
 path = "tests/derive_no_alloc.rs"
 
 [[test]]
+name = "document"
+path = "tests/document.rs"
+
+[[test]]
+name = "nesting"
+path = "tests/nesting.rs"
+
+[[test]]
 name = "pem"
 path = "tests/pem.rs"
 
@@ -99,8 +112,12 @@ path = "tests/pem.rs"
 name = "set_of"
 path = "tests/set_of.rs"
 
+[[test]]
+name = "value_ord"
+path = "tests/value_ord.rs"
+
 [dependencies.arbitrary]
-version = "1.4"
+version = "1.4.2"
 features = ["derive"]
 optional = true
 
@@ -115,6 +132,10 @@ optional = true
 
 [dependencies.der_derive]
 version = "0.8"
+optional = true
+
+[dependencies.derive_arbitrary]
+version = "1.4.2"
 optional = true
 
 [dependencies.flagset]
@@ -156,7 +177,6 @@ cast_precision_loss = "warn"
 cast_sign_loss = "warn"
 checked_conversions = "warn"
 doc_markdown = "warn"
-from_iter_instead_of_collect = "warn"
 implicit_saturating_sub = "warn"
 manual_assert = "warn"
 map_unwrap_or = "warn"

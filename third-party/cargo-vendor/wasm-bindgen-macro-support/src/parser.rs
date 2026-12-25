@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::str::Chars;
 use std::{char, iter};
 
@@ -47,11 +48,18 @@ struct AttributeParseState {
     parsed: Cell<usize>,
     checks: Cell<usize>,
     unused_attrs: RefCell<Vec<UnusedState>>,
+    conflicting_attrs: RefCell<Vec<ConflictState>>,
 }
 
 struct UnusedState {
     error: bool,
     ident: Ident,
+}
+
+/// An option that is ignored because a conflicting one is also set.
+struct ConflictState {
+    ignored: Ident,
+    used: &'static str,
 }
 
 /// Parsed attributes from a `#[wasm_bindgen(..)]`.
@@ -77,7 +85,7 @@ macro_rules! attrgen {
             (constructor, false, Constructor(Span)),
             (method, false, Method(Span)),
             (r#this, false, This(Span)),
-            (static_method_of, false, StaticMethodOf(Span, Ident)),
+            (static_method_of, false, StaticMethodOf(Span, syn::TypePath)),
             (js_namespace, false, JsNamespace(Span, JsNamespace, Vec<Span>)),
             (module, true, Module(Span, String, Span)),
             (raw_module, true, RawModule(Span, String, Span)),
@@ -111,11 +119,14 @@ macro_rules! attrgen {
             (fallback, false, Fallback(Span)),
             (main, false, Main(Span)),
             (start, false, Start(Span)),
+            (experimental_tokio, false, ExperimentalTokio(Span, Option<String>)),
             (wasm_bindgen, false, WasmBindgen(Span, syn::Path)),
             (js_sys, false, JsSys(Span, syn::Path)),
             (wasm_bindgen_futures, false, WasmBindgenFutures(Span, syn::Path)),
             (skip, false, Skip(Span)),
             (slice_to_array, false, SliceToArray(Span)),
+            (slice, false, Slice(Span, Ident)),
+            (vec, false, Vec(Span, Ident)),
             (typescript_type, false, TypeScriptType(Span, String, Span)),
             (getter_with_clone, false, GetterWithClone(Span)),
             (static_string, false, StaticString(Span)),
@@ -127,8 +138,17 @@ macro_rules! attrgen {
             (unchecked_optional_param_type, true, OptionalParamType(Span, String, Span)),
             (param_description, true, ParamDesc(Span, String, Span)),
 
+            // Opt-in to the experimental per-monomorphisation generic import
+            // codegen path (interpreter-discovered, marker-terminated) instead
+            // of the type-erasure path.
+            (experimental_generic_mono, true, GenericPerMono(Span)),
+
             // For testing purposes only.
             (assert_no_shim, false, AssertNoShim(Span)),
+
+            // JSPI attributes
+            (jspi, false, Jspi(Span)),
+            (suspending, false, Suspending(Span)),
         }
     };
 }
@@ -388,6 +408,21 @@ impl Parse for BindgenAttr {
                     input.parse::<AnyIdent>()?.0
                 };
                 return Ok(BindgenAttr::$variant(attr_span, ident))
+            });
+
+            (@parser $variant:ident(Span, syn::TypePath)) => ({
+                input.parse::<Token![=]>()?;
+                // Preserve the string-literal spelling accepted by the former
+                // identifier parser while also allowing generic arguments.
+                let path = if input.peek(syn::LitStr) {
+                    let litstr = input.parse::<syn::LitStr>()?;
+                    syn::parse_str::<syn::TypePath>(&litstr.value()).map_err(|e| {
+                        syn::Error::new(litstr.span(), format!("expected a type path: {e}"))
+                    })?
+                } else {
+                    input.parse()?
+                };
+                return Ok(BindgenAttr::$variant(attr_span, path));
             });
 
             (@parser $variant:ident(Span, Option<String>)) => ({
@@ -909,27 +944,70 @@ impl<'a>
         &ast::Program,
         BindgenAttrs,
         &'a Option<ast::ImportModule>,
+        SeqValues,
         bool,
+        &'a mut Option<Vec<String>>,
+        &'a BlockTypes,
     )> for syn::ForeignItemFn
 {
     type Target = ast::ImportKind;
 
     fn convert(
         mut self,
-        (program, opts, module, block_slice_to_array): (
+        (
+            program,
+            opts,
+            module,
+            block_seq_values,
+            block_generic_per_mono,
+            js_namespace,
+            block_types,
+        ): (
             &ast::Program,
             BindgenAttrs,
             &'a Option<ast::ImportModule>,
+            SeqValues,
             bool,
+            &'a mut Option<Vec<String>>,
+            &'a BlockTypes,
         ),
     ) -> Result<Self::Target, Diagnostic> {
-        // `slice_to_array` is inherited from the enclosing `extern "C"`
-        // block, optionally OR'd with a fn-level attribute, which then
-        // applies to every `&[T]` / `Option<&[T]>` argument unless an
-        // individual arg overrides it via its own attribute (the
-        // attribute is additive — you can only opt in, not out).
-        let fn_slice_to_array = block_slice_to_array || opts.slice_to_array().is_some();
-        let args_attrs = extract_args_attrs(&mut self.sig, fn_slice_to_array)?;
+        // `experimental_generic_mono` is inherited from the enclosing
+        // `extern "C"` block, optionally OR'd with a fn-level attribute.
+        //
+        // A block-level flag applies only to the functions it *can* apply to:
+        // the per-monomorphisation path needs at least one type parameter, so a
+        // non-generic function in the block silently keeps the ordinary
+        // single-shim path. This mirrors the slice-mode attributes, which are
+        // likewise a no-op on an argument that isn't slice-shaped, and it means
+        // a block can mix generic and non-generic imports without having to be
+        // split up.
+        //
+        // Writing the attribute *on* a non-generic function is still an error
+        // (raised in codegen): there the user named a specific function and the
+        // request cannot be honoured, so silence would hide a real mistake.
+        let fn_generic_per_mono = opts.experimental_generic_mono().is_some();
+        // A named type parameter isn't the only way a signature is generic:
+        // argument-position `impl Trait` desugars to an anonymous one that
+        // never appears in `self.sig.generics`, so it has to be checked for
+        // separately, or a bare-`impl Trait` function would look non-generic
+        // to the block-level flag above (despite `experimental_generic_mono` fully
+        // supporting it; see `codegen::try_to_tokens_generic`).
+        let is_generic = self.sig.generics.type_params().next().is_some()
+            || self.sig.inputs.iter().any(|arg| match arg {
+                syn::FnArg::Typed(pat_type) => crate::generics::has_impl_trait(&pat_type.ty),
+                syn::FnArg::Receiver(_) => false,
+            });
+        let generic_per_mono = fn_generic_per_mono || (block_generic_per_mono && is_generic);
+
+        // `slice = ..` and `vec = ..` are each inherited from the enclosing
+        // `extern "C"` block, overridden by a fn-level attribute, and then by a
+        // per-arg one.
+        let mut inherited = seq_values(&opts)?;
+        for (value, block) in inherited.iter_mut().zip(block_seq_values) {
+            *value = value.or(block);
+        }
+        let args_attrs = extract_args_attrs(&mut self.sig, Some(inherited))?;
         let (mut wasm, _) = function_from_decl(
             &self.sig.ident,
             &opts,
@@ -980,15 +1058,20 @@ impl<'a>
 
             let class_name = match class_ty {
                 syn::Type::Path(syn::TypePath {
+                    attrs: _,
                     qself: None,
                     ref path,
                 }) => path,
                 _ => bail_span!(class_ty, "first argument of method must be a path"),
             };
 
-            let class_name_str = js_class.map(Ok).unwrap_or_else(|| {
-                extract_path_ident(class_name, true).map(|i| i.unraw().to_string())
-            })?;
+            let class_name_str = match js_class {
+                Some(class) => class,
+                None => match block_type_class(block_types, class_name, js_namespace) {
+                    Some(class) => class,
+                    None => extract_path_ident(class_name, true)?.unraw().to_string(),
+                },
+            };
 
             ast::ImportFunctionKind::Method {
                 class: class_name_str,
@@ -996,22 +1079,19 @@ impl<'a>
                 kind,
             }
         } else if let Some(cls) = opts.static_method_of() {
-            let class = opts
-                .js_class()
-                .map(|p| p.0.into())
-                .unwrap_or_else(|| cls.unraw().to_string());
+            if cls.qself.is_some() {
+                bail_span!(
+                    cls,
+                    "static_method_of does not support qualified-self projections"
+                );
+            }
+            let class = match opts.js_class() {
+                Some(class) => class.0.into(),
+                None => block_type_class(block_types, &cls.path, js_namespace)
+                    .unwrap_or_else(|| cls.path.segments.last().unwrap().ident.unraw().to_string()),
+            };
 
-            let ty = syn::Type::Path(syn::TypePath {
-                qself: None,
-                path: syn::Path {
-                    leading_colon: None,
-                    segments: std::iter::once(syn::PathSegment {
-                        ident: cls.clone(),
-                        arguments: syn::PathArguments::None,
-                    })
-                    .collect(),
-                },
-            });
+            let ty = syn::Type::Path(cls.clone());
 
             let kind = ast::MethodKind::Operation(ast::Operation {
                 is_static: true,
@@ -1026,16 +1106,18 @@ impl<'a>
             };
             let class_name = match get_ty(class) {
                 syn::Type::Path(syn::TypePath {
+                    attrs: _,
                     qself: None,
                     ref path,
                 }) => path,
                 _ => bail_span!(self, "return value of constructor must be a bare path"),
             };
-            let class_name = extract_path_ident(class_name, true)?;
-            let class_name = opts
-                .js_class()
-                .map(|p| p.0.into())
-                .unwrap_or_else(|| class_name.unraw().to_string());
+            let class_ident = extract_path_ident(class_name, true)?;
+            let class_name = match opts.js_class() {
+                Some(class) => class.0.into(),
+                None => block_type_class(block_types, class_name, js_namespace)
+                    .unwrap_or_else(|| class_ident.unraw().to_string()),
+            };
 
             ast::ImportFunctionKind::Method {
                 class: class_name,
@@ -1055,6 +1137,42 @@ impl<'a>
             ));
         }
 
+        let assert_no_shim = opts.assert_no_shim();
+        // Both of the following are rejected here rather than in cli-support so
+        // the diagnostic points at the declaration instead of surfacing after a
+        // successful compile with no span to blame.
+        if generic_per_mono {
+            // Per-monomorphisation codegen manufactures one shim per concrete
+            // instantiation, so "has no shim" can never hold.
+            if let Some(span) = assert_no_shim {
+                return Err(Diagnostic::span_error(
+                    *span,
+                    "`assert_no_shim` cannot be used with `experimental_generic_mono`, which always \
+                     generates one shim per monomorphisation",
+                ));
+            }
+            // The generic-import binding metadata (`GenericImportMeta`) does not
+            // carry `suspending`, so a suspending per-mono import would silently
+            // lose its JSPI treatment.
+            if let Some(span) = opts.suspending() {
+                return Err(Diagnostic::span_error(
+                    *span,
+                    "`suspending` cannot be used with `experimental_generic_mono`; use the \
+                     type-erasure generic path for suspending imports",
+                ));
+            }
+            // Reexport names a single descriptor shim, and a per-monomorphisation
+            // import has no single shim to name.
+            if opts.reexport().is_some() {
+                return Err(Diagnostic::span_error(
+                    self.sig.ident.span(),
+                    "`reexport` cannot be used with `experimental_generic_mono`, because one binding is \
+                     manufactured per monomorphisation and there is no single shim to reexport; \
+                     remove the reexport or use the type-erasure generic path",
+                ));
+            }
+        }
+
         let shim = {
             let ns = match kind {
                 ast::ImportFunctionKind::Normal => (0, "n"),
@@ -1062,10 +1180,8 @@ impl<'a>
             };
             // Include cfg attributes in the hash so that functions with different
             // cfg gates get different shim names, even if their signatures are identical.
-            let cfg_attrs: String = self
-                .attrs
+            let cfg_attrs: String = crate::cfg_gate_attrs(&self.attrs)
                 .iter()
-                .filter(|attr| attr.path().is_ident("cfg"))
                 .map(|attr| attr.to_token_stream().to_string())
                 .collect();
             let data = (
@@ -1074,14 +1190,67 @@ impl<'a>
                 module,
                 cfg_attrs,
             );
-            format!(
-                "__wbg_{}_{}",
-                wasm.name
-                    .chars()
-                    .filter(|&c| c.is_ascii_alphanumeric() || c == '_')
-                    .collect::<String>(),
-                ShortHash(data)
-            )
+            let name = wasm
+                .name
+                .chars()
+                .filter(|&c| c.is_ascii_alphanumeric() || c == '_')
+                .collect::<String>();
+            let call_style = ImportCallStyle {
+                catch,
+                variadic,
+                r#final: opts.r#final().is_some(),
+                suspending: opts.suspending().is_some(),
+                generic_per_mono,
+                method_kind: match &kind {
+                    ast::ImportFunctionKind::Method {
+                        kind:
+                            ast::MethodKind::Operation(ast::Operation {
+                                is_static: false,
+                                kind: ast::OperationKind::Regular,
+                            }),
+                        ..
+                    }
+                    | ast::ImportFunctionKind::Normal => None,
+                    ast::ImportFunctionKind::Method { kind, .. } => Some(kind),
+                },
+                slice_to_array: wasm
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, arg)| {
+                        (arg.seq_modes.iter()).any(|m| m.value == ast::SeqValue::SliceToArray)
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+                seq_modes: wasm
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, arg)| {
+                        (arg.seq_modes.iter())
+                            .filter(|m| m.value != ast::SeqValue::SliceToArray)
+                            .map(move |m| (i, *m))
+                    })
+                    .collect(),
+                js_name: (name != wasm.name).then_some(&wasm.name),
+            };
+            // Imports with the same shim name share one binding, so everything
+            // that changes the JS a binding calls, or how it calls it, is part
+            // of the hash. The resolved `js_namespace` (item-level, or
+            // inherited from the enclosing `extern "C"` block), the `inline_js`
+            // snippet (see `inline_js_snippet`) and the call style are only
+            // hashed when present, so that imports without them keep their
+            // names.
+            let hash = match (
+                js_namespace.as_deref(),
+                inline_js_snippet(program, module),
+                (!call_style.is_plain()).then_some(call_style),
+            ) {
+                (None, None, None) => ShortHash(data).to_string(),
+                (Some(ns), None, None) => ShortHash((data, ns)).to_string(),
+                (ns, snippet, call_style) => ShortHash((data, ns, snippet, call_style)).to_string(),
+            };
+            format!("__wbg_{name}_{hash}")
         };
         if let Some(span) = opts.r#final() {
             if opts.structural().is_some() {
@@ -1089,7 +1258,26 @@ impl<'a>
                 return Err(Diagnostic::span_error(*span, msg));
             }
         }
-        let assert_no_shim = opts.assert_no_shim().is_some();
+        let assert_no_shim = assert_no_shim.is_some();
+        let suspending = opts.suspending().is_some();
+        if suspending && wasm.r#async {
+            if let Some(span) = opts.suspending() {
+                return Err(Diagnostic::span_error(
+                    *span,
+                    "`suspending` cannot be combined with `async`: a suspending \
+                     import returns the settled value directly, so declare a \
+                     plain `fn` with the resolved type as its return type",
+                ));
+            }
+        }
+        if wasm.jspi {
+            if let Some(span) = opts.jspi() {
+                return Err(Diagnostic::span_error(
+                    *span,
+                    "`jspi` can only be used on exported functions, not imports",
+                ));
+            }
+        }
 
         let mut doc_comment = String::new();
         // Extract the doc comments from our list of attributes.
@@ -1135,6 +1323,7 @@ impl<'a>
         let ret = ast::ImportKind::Function(ast::ImportFunction {
             function: wasm,
             assert_no_shim,
+            suspending,
             kind,
             js_ret,
             catch,
@@ -1147,6 +1336,7 @@ impl<'a>
             wasm_bindgen_futures: program.wasm_bindgen_futures.clone(),
             js_sys: program.js_sys.clone(),
             generics: self.sig.generics,
+            generic_per_mono,
         });
         opts.check_used();
 
@@ -1154,12 +1344,24 @@ impl<'a>
     }
 }
 
-impl ConvertToAst<(&ast::Program, BindgenAttrs)> for syn::ForeignItemType {
+impl<'a>
+    ConvertToAst<(
+        &ast::Program,
+        BindgenAttrs,
+        &'a Option<ast::ImportModule>,
+        Option<&'a [String]>,
+    )> for syn::ForeignItemType
+{
     type Target = ast::ImportKind;
 
     fn convert(
         self,
-        (program, attrs): (&ast::Program, BindgenAttrs),
+        (program, attrs, module, js_namespace): (
+            &ast::Program,
+            BindgenAttrs,
+            &'a Option<ast::ImportModule>,
+            Option<&'a [String]>,
+        ),
     ) -> Result<Self::Target, Diagnostic> {
         let js_name = attrs
             .js_name_no_symbol("extern types with #[wasm_bindgen]")?
@@ -1167,7 +1369,25 @@ impl ConvertToAst<(&ast::Program, BindgenAttrs)> for syn::ForeignItemType {
         let typescript_type = attrs.typescript_type().map(|s| s.0.to_string());
         let is_type_of = attrs.is_type_of().cloned();
         let unraw_ident = self.ident.unraw();
-        let hash = ShortHash((attrs.js_namespace().map(|(ns, _)| ns.0), &unraw_ident));
+        let cfg_attrs: String = crate::cfg_gate_attrs(&self.attrs)
+            .iter()
+            .map(|attr| attr.to_token_stream().to_string())
+            .collect();
+        // Everything that selects the JS class is part of the `instanceof`
+        // shim's identity, as for imported functions and statics. Unlike
+        // those, it is all hashed even when absent: an `instanceof` shim only
+        // ends up in the output of code that checks the type, so few names
+        // change, and one tuple is easier to keep complete. Vendor prefixes
+        // are left out because the CLI applies them to every import of the
+        // same JS name anyway.
+        let hash = ShortHash((
+            &js_name,
+            module,
+            &unraw_ident,
+            js_namespace,
+            inline_js_snippet(program, module),
+            cfg_attrs,
+        ));
         let shim = format!("__wbg_instanceof_{unraw_ident}_{hash}");
         let mut extends = Vec::new();
         let mut vendor_prefixes = Vec::new();
@@ -1199,7 +1419,7 @@ impl ConvertToAst<(&ast::Program, BindgenAttrs)> for syn::ForeignItemType {
             if param.default.is_none() {
                 let generics = generics.get_or_insert_with(|| self.generics.clone());
                 let type_param_mut = generics.type_params_mut().nth(n).unwrap();
-                type_param_mut.default = Some(syn::parse_quote! { JsValue });
+                type_param_mut.default = Some((Default::default(), syn::parse_quote! { JsValue }));
             }
         }
 
@@ -1224,14 +1444,24 @@ impl ConvertToAst<(&ast::Program, BindgenAttrs)> for syn::ForeignItemType {
     }
 }
 
-impl<'a> ConvertToAst<(&ast::Program, BindgenAttrs, &'a Option<ast::ImportModule>)>
-    for syn::ForeignItemStatic
+impl<'a>
+    ConvertToAst<(
+        &ast::Program,
+        BindgenAttrs,
+        &'a Option<ast::ImportModule>,
+        Option<&'a [String]>,
+    )> for syn::ForeignItemStatic
 {
     type Target = ast::ImportKind;
 
     fn convert(
         self,
-        (program, opts, module): (&ast::Program, BindgenAttrs, &'a Option<ast::ImportModule>),
+        (program, opts, module, js_namespace): (
+            &ast::Program,
+            BindgenAttrs,
+            &'a Option<ast::ImportModule>,
+            Option<&'a [String]>,
+        ),
     ) -> Result<Self::Target, Diagnostic> {
         if let syn::StaticMutability::Mut(_) = self.mutability {
             bail_span!(self.mutability, "cannot import mutable globals yet")
@@ -1250,7 +1480,17 @@ impl<'a> ConvertToAst<(&ast::Program, BindgenAttrs, &'a Option<ast::ImportModule
             .unwrap_or(&default_name)
             .to_string();
         let unraw_ident = self.ident.unraw();
-        let hash = ShortHash((&js_name, module, &unraw_ident));
+        // As for functions above, the resolved `js_namespace` and the
+        // `inline_js` snippet are only hashed when present. A static has no
+        // call style: its binding just reads `js_name` from its module and
+        // namespace.
+        let hash = match (js_namespace, inline_js_snippet(program, module)) {
+            (None, None) => ShortHash((&js_name, module, &unraw_ident)).to_string(),
+            (Some(ns), None) => ShortHash((&js_name, module, &unraw_ident, ns)).to_string(),
+            (ns, Some(snippet)) => {
+                ShortHash((&js_name, module, &unraw_ident, ns, snippet)).to_string()
+            }
+        };
         let shim = format!("__wbg_static_accessor_{unraw_ident}_{hash}");
         let thread_local = opts.get_thread_local()?;
 
@@ -1260,6 +1500,7 @@ impl<'a> ConvertToAst<(&ast::Program, BindgenAttrs, &'a Option<ast::ImportModule
             vis: self.vis,
             rust_name: self.ident.clone(),
             js_name,
+            attrs: self.attrs,
             shim: Ident::new(&shim, Span::call_site()),
             wasm_bindgen: program.wasm_bindgen.clone(),
             thread_local,
@@ -1310,13 +1551,16 @@ impl<'a> ConvertToAst<(&ast::Program, BindgenAttrs, &'a Option<ast::ImportModule
         };
 
         let unraw_ident = self.ident.unraw();
-        let hash = ShortHash((&module, &unraw_ident));
+        // The string itself is what the shim returns, so it is part of the
+        // shim's identity.
+        let hash = ShortHash((&module, &unraw_ident, &string));
         let shim = format!("__wbg_string_{unraw_ident}_{hash}");
         opts.check_used();
         Ok(ast::ImportKind::String(ast::ImportString {
             ty: *self.ty,
             vis: self.vis,
             rust_name: self.ident.clone(),
+            attrs: self.attrs,
             shim: Ident::new(&shim, Span::call_site()),
             wasm_bindgen: program.wasm_bindgen.clone(),
             js_sys: program.js_sys.clone(),
@@ -1371,18 +1615,27 @@ impl ConvertToAst<(BindgenAttrs, Vec<FnArgAttrs>)> for syn::ItemFn {
 fn get_self_method(r: syn::Receiver) -> ast::MethodSelf {
     // The tricky part here is that `r` can have many forms. E.g. `self`,
     // `&self`, `&mut self`, `self: Self`, `self: &Self`, `self: &mut Self`,
-    // `self: Box<Self>`, `self: Rc<Self>`, etc.
-    // Luckily, syn always populates the `ty` field with the type of `self`, so
-    // e.g. `&self` gets the type `&Self`. So we only have check whether the
-    // type is a reference or not.
-    match &*r.ty {
-        syn::Type::Reference(ty) => {
-            if ty.mutability.is_some() {
+    // `self: Box<Self>`, `self: Rc<Self>`, etc. The shorthand forms are
+    // covered by `ReceiverKind::Value`/`ReceiverKind::Reference`; for the
+    // `self: Ty` forms we check whether the explicit type is a reference.
+    match &r.kind {
+        syn::ReceiverKind::Reference(_, _, mutability) => {
+            if mutability.is_some() {
                 ast::MethodSelf::RefMutable
             } else {
                 ast::MethodSelf::RefShared
             }
         }
+        syn::ReceiverKind::Typed(_, ty) => match &**ty {
+            syn::Type::Reference(ty) => {
+                if ty.mutability.is_some() {
+                    ast::MethodSelf::RefMutable
+                } else {
+                    ast::MethodSelf::RefShared
+                }
+            }
+            _ => ast::MethodSelf::ByValue,
+        },
         _ => ast::MethodSelf::ByValue,
     }
 }
@@ -1416,6 +1669,7 @@ fn function_from_decl(
         );
     }
 
+    let paren_span = sig.paren_token.span.join();
     let syn::Signature { inputs, output, .. } = sig;
 
     // A helper function to replace `Self` in the function signature of methods.
@@ -1548,7 +1802,9 @@ fn function_from_decl(
                 "free functions with #[wasm_bindgen] do not support symbols in js_name",
             ));
         }
-        let kind = operation_kind(opts);
+        // Callers that use the kind call `operation_kind`, which warns about
+        // ignored options.
+        let (kind, _) = pick_operation_kind(opts);
         let prefix = match kind {
             OperationKind::Setter(_) => "set_",
             _ => "",
@@ -1561,11 +1817,44 @@ fn function_from_decl(
     Ok((
         ast::Function {
             name_span,
+            paren_span,
             name,
             rust_attrs: attrs,
             rust_vis: vis,
-            r#unsafe: sig.unsafety.is_some(),
+            r#unsafe: matches!(sig.safety, syn::Safety::Unsafe(_)),
             r#async: sig.asyncness.is_some(),
+            jspi: opts.jspi().is_some(),
+            tokio: match opts.experimental_tokio() {
+                Some(mode) => {
+                    let span = opts
+                        .attrs
+                        .iter()
+                        .find_map(|(_, attr)| match attr {
+                            BindgenAttr::ExperimentalTokio(span, _) => Some(*span),
+                            _ => None,
+                        })
+                        .unwrap();
+                    if sig.asyncness.is_none() {
+                        return Err(Diagnostic::span_error(
+                            span,
+                            "#[wasm_bindgen(experimental_tokio)] can only be applied to `async` functions",
+                        ));
+                    }
+                    match mode.as_deref() {
+                        None => Some(ast::TokioMode::Ambient),
+                        Some("isolated") => Some(ast::TokioMode::Isolated),
+                        Some(other) => {
+                            return Err(Diagnostic::span_error(
+                                span,
+                                format!(
+                                    "unknown tokio mode `{other}`; expected `experimental_tokio` or `experimental_tokio = \"isolated\"`"
+                                ),
+                            ))
+                        }
+                    }
+                }
+                None => None,
+            },
             generate_typescript: opts.skip_typescript().is_none(),
             generate_jsdoc: opts.skip_jsdoc().is_none(),
             variadic: opts.variadic().is_some(),
@@ -1584,7 +1873,7 @@ fn function_from_decl(
                     js_type: attrs.js_type,
                     optional: attrs.optional,
                     desc: attrs.desc,
-                    slice_to_array: attrs.slice_to_array,
+                    seq_modes: attrs.seq_modes,
                 })
                 .collect(),
         },
@@ -1599,23 +1888,128 @@ struct FnArgAttrs {
     js_type: Option<String>,
     optional: bool,
     desc: Option<String>,
-    /// When set, an `&[T]` (or `Option<&[T]>`) argument is converted to a
-    /// freshly-allocated buffer that JS receives as a plain `Array` rather
-    /// than a typed array (for primitive element kinds). The wire format
-    /// matches `Vec<T>` (ownership transferred + freed by JS) but the
-    /// JS-visible type is always a plain `Array`.
-    slice_to_array: bool,
+    /// See [`ast::FunctionArgumentData::seq_modes`].
+    seq_modes: Vec<ast::SeqMode>,
 }
 
-/// Extracts function arguments attributes. `default_slice_to_array` is the
-/// inherited flag from the enclosing function / `extern "C"` block; per-arg
-/// `#[wasm_bindgen(slice_to_array)]` ORs on top of it.
+/// The `slice = ..` and `vec = ..` values given at one level, indexed by
+/// [`ast::SeqKey`].
+type SeqValues = [Option<ast::SeqValue>; 2];
+
+const SEQ_KEYS: [ast::SeqKey; 2] = [ast::SeqKey::Slice, ast::SeqKey::Vec];
+
+/// The `slice` and `vec` keys written on an exported function or argument,
+/// each an error at its key. They only select what an imported function's
+/// arguments become in JS.
+fn export_seq_mode_errors(attrs: &BindgenAttrs) -> Vec<Diagnostic> {
+    attrs
+        .attrs
+        .iter()
+        .filter_map(|(used, attr)| {
+            let (span, key) = match attr {
+                BindgenAttr::Slice(span, _) => (span, "slice"),
+                BindgenAttr::Vec(span, _) => (span, "vec"),
+                _ => return None,
+            };
+            used.set(true);
+            Some(Diagnostic::span_error(
+                *span,
+                format!("`{key}` only applies to arguments of imported JS functions"),
+            ))
+        })
+        .collect()
+}
+
+/// The `slice = ..` and `vec = ..` values in a `#[wasm_bindgen(..)]`
+/// attribute set. The deprecated `slice_to_array` is `slice = array`, so it
+/// and `slice = ..` at one level could only agree or contradict, and are an
+/// error naming both spans.
+fn seq_values(attrs: &BindgenAttrs) -> Result<SeqValues, Diagnostic> {
+    let mut values = [None; 2];
+    for key in SEQ_KEYS {
+        let ident = match key {
+            ast::SeqKey::Slice => attrs.slice(),
+            ast::SeqKey::Vec => attrs.vec(),
+        };
+        let Some(ident) = ident else { continue };
+        values[key as usize] = Some(match (key, ident.to_string().as_str()) {
+            (ast::SeqKey::Slice, "view") => ast::SeqValue::View,
+            (_, "copy") => ast::SeqValue::Copy,
+            (_, "array") => ast::SeqValue::Array,
+            (ast::SeqKey::Slice, "transfer") => {
+                bail_span!(
+                    ident,
+                    "`slice = transfer` is reserved and not yet supported"
+                )
+            }
+            (ast::SeqKey::Vec, "view") => bail_span!(
+                ident,
+                "`vec = view` is not supported: owned data is freed after the call, so JS \
+                 always receives a copy; use `vec = copy` or `vec = array`"
+            ),
+            (ast::SeqKey::Slice, other) => bail_span!(
+                ident,
+                "unknown slice mode `{other}`; expected `slice = view`, `slice = array` or \
+                 `slice = copy`"
+            ),
+            (ast::SeqKey::Vec, other) => bail_span!(
+                ident,
+                "unknown vec mode `{other}`; expected `vec = copy` or `vec = array`"
+            ),
+        });
+    }
+    if let Some(alias_span) = attrs.slice_to_array() {
+        if let Some(slice) = attrs.slice() {
+            let msg = "cannot specify both `slice_to_array` and `slice`; use `slice = array`";
+            Diagnostic::from_vec(vec![
+                Diagnostic::span_error(*alias_span, msg),
+                Diagnostic::span_error(slice.span(), msg),
+            ])?;
+        }
+        values[ast::SeqKey::Slice as usize] = Some(ast::SeqValue::SliceToArray);
+    }
+    Ok(values)
+}
+
+/// A `&mut [T]` only works as a view: any other `slice` mode hands JS a copy,
+/// so its writes would be silently discarded rather than written back. Checked
+/// wherever the `&mut` is visible, inherited modes included, as for the
+/// released `slice_to_array`; the CLI checks a mode written on an aliased one.
+fn check_mut_slice(ty: &syn::Type, mode: ast::SeqMode) -> Result<(), Diagnostic> {
+    let is_mut = crate::codegen::detect_slice_or_option_slice(ty).is_some_and(|s| s.is_mut);
+    let (attr, shape) = match mode.value {
+        _ if !is_mut || mode.key != ast::SeqKey::Slice => return Ok(()),
+        ast::SeqValue::View => return Ok(()),
+        ast::SeqValue::Array => ("slice = array", "plain `Array`"),
+        ast::SeqValue::SliceToArray => ("slice_to_array", "plain `Array`"),
+        ast::SeqValue::Copy => ("slice = copy", "typed array"),
+    };
+    Err(Diagnostic::spanned_error(
+        ty,
+        format!(
+            "`{attr}` cannot be applied to a `&mut` slice: JS receives an owned \
+             {shape}, so its writes are never written back into the caller's slice — use a \
+             shared slice if JS only needs to read the elements, or set `slice = view` on \
+             this argument (the mode may be inherited from the function or the enclosing \
+             `extern \"C\"` block) to keep the writable typed-array view"
+        ),
+    ))
+}
+
+/// Extracts function arguments attributes.
+///
+/// `import` holds the inherited `slice` / `vec` values when `sig` belongs to
+/// an imported (`extern "C"`) function. It is `None` for exported free
+/// functions and impl-block methods, where the modes are a documented no-op.
 fn extract_args_attrs(
     sig: &mut syn::Signature,
-    default_slice_to_array: bool,
+    import: Option<SeqValues>,
 ) -> Result<Vec<FnArgAttrs>, Diagnostic> {
     let mut args_attrs = vec![];
     let mut seen_optional: Option<Span> = None;
+    // Collected rather than returned eagerly so that every offending
+    // mode in the signature is reported in one compile.
+    let mut seq_mode_errors = vec![];
     for input in sig.inputs.iter_mut() {
         if let syn::FnArg::Typed(pat_type) = input {
             let attrs = BindgenAttrs::find(&mut pat_type.attrs)?;
@@ -1685,6 +2079,46 @@ fn extract_args_attrs(
                 }
             }
 
+            let seq_modes = match &import {
+                Some(inherited) => {
+                    let own = seq_values(&attrs).unwrap_or_else(|diagnostic| {
+                        seq_mode_errors.push(diagnostic);
+                        [None; 2]
+                    });
+                    SEQ_KEYS
+                        .into_iter()
+                        .filter_map(|key| {
+                            let own = own[key as usize];
+                            let value = own.or(inherited[key as usize])?;
+                            let mode = ast::SeqMode {
+                                key,
+                                value,
+                                // `slice_to_array` keeps its released no-op on an
+                                // argument it doesn't apply to.
+                                explicit: own.is_some() && value != ast::SeqValue::SliceToArray,
+                            };
+                            let default = match key {
+                                ast::SeqKey::Slice => ast::SeqValue::View,
+                                ast::SeqKey::Vec => ast::SeqValue::Copy,
+                            };
+                            if !mode.explicit && value == default {
+                                return None;
+                            }
+                            check_mut_slice(&pat_type.ty, mode)
+                                .map_err(|diagnostic| seq_mode_errors.push(diagnostic))
+                                .ok()?;
+                            Some(mode)
+                        })
+                        .collect()
+                }
+                None => {
+                    // `slice_to_array` keeps its released no-op on exports.
+                    attrs.slice_to_array();
+                    seq_mode_errors.extend(export_seq_mode_errors(&attrs));
+                    vec![]
+                }
+            };
+
             let arg_attrs = FnArgAttrs {
                 js_name: attrs
                     .js_name()
@@ -1708,13 +2142,14 @@ fn extract_args_attrs(
                         check_js_comment_close(description, span)?;
                         Ok(Some(description.to_string()))
                     })?,
-                slice_to_array: default_slice_to_array || attrs.slice_to_array().is_some(),
+                seq_modes,
             };
             // throw error for any unused attrs
             attrs.enforce_used()?;
             args_attrs.push(arg_attrs);
         }
     }
+    Diagnostic::from_vec(seq_mode_errors)?;
     Ok(args_attrs)
 }
 
@@ -1758,9 +2193,9 @@ impl<'a> MacroParse<(Option<BindgenAttrs>, &'a mut TokenStream)> for syn::Item {
                 if let Some((i, _)) = no_mangle {
                     f.attrs.remove(i);
                 }
-                // extract fn args attributes before parsing to tokens stream;
-                // `slice_to_array` is irrelevant for exported free functions.
-                let args_attrs = extract_args_attrs(&mut f.sig, false)?;
+                Diagnostic::from_vec(export_seq_mode_errors(&opts))?;
+                // extract fn args attributes before parsing to tokens stream
+                let args_attrs = extract_args_attrs(&mut f.sig, None)?;
                 let comments = extract_doc_comments(&f.attrs);
                 // If the function isn't used for anything other than being exported to JS,
                 // it'll be unused when not building for the Wasm target and produce a
@@ -1815,6 +2250,18 @@ impl<'a> MacroParse<(Option<BindgenAttrs>, &'a mut TokenStream)> for syn::Item {
             }
             syn::Item::Impl(mut i) => {
                 let opts = opts.unwrap_or_default();
+                // The methods take their crate paths from the class marker,
+                // which reads them off `program`.
+                if let Some(path) = opts.wasm_bindgen() {
+                    program.wasm_bindgen = path.clone();
+                }
+                if let Some(path) = opts.js_sys() {
+                    program.js_sys = path.clone();
+                }
+                if let Some(path) = opts.wasm_bindgen_futures() {
+                    program.wasm_bindgen_futures = path.clone();
+                }
+                Diagnostic::from_vec(export_seq_mode_errors(&opts))?;
                 (&mut i).macro_parse(program, opts)?;
                 i.to_tokens(tokens);
             }
@@ -1854,9 +2301,9 @@ impl<'a> MacroParse<(Option<BindgenAttrs>, &'a mut TokenStream)> for syn::Item {
 
 impl MacroParse<BindgenAttrs> for &mut syn::ItemImpl {
     fn macro_parse(self, program: &mut ast::Program, opts: BindgenAttrs) -> Result<(), Diagnostic> {
-        if self.defaultness.is_some() {
+        if self.modifiers.defaultness.is_some() {
             bail_span!(
-                self.defaultness,
+                self.modifiers.defaultness,
                 "#[wasm_bindgen] default impls are not supported"
             );
         }
@@ -1866,7 +2313,7 @@ impl MacroParse<BindgenAttrs> for &mut syn::ItemImpl {
                 "#[wasm_bindgen] unsafe impls are not supported"
             );
         }
-        if let Some((_, path, _)) = &self.trait_ {
+        if let Some((path, _)) = &self.trait_ {
             bail_span!(path, "#[wasm_bindgen] trait impls are not supported");
         }
         if !self.generics.params.is_empty() {
@@ -1877,6 +2324,7 @@ impl MacroParse<BindgenAttrs> for &mut syn::ItemImpl {
         }
         let name = match get_ty(&self.self_ty) {
             syn::Type::Path(syn::TypePath {
+                attrs: _,
                 qself: None,
                 ref path,
             }) => path,
@@ -2020,7 +2468,7 @@ impl MacroParse<&ClassMarker> for &mut syn::ImplItemFn {
             syn::Visibility::Public(_) => {}
             _ => return Ok(()),
         }
-        if self.defaultness.is_some() {
+        if self.modifiers.defaultness.is_some() {
             panic!("default methods are not supported");
         }
         if self.sig.constness.is_some() {
@@ -2031,6 +2479,7 @@ impl MacroParse<&ClassMarker> for &mut syn::ImplItemFn {
         }
 
         let opts = BindgenAttrs::find(&mut self.attrs)?;
+        Diagnostic::from_vec(export_seq_mode_errors(&opts))?;
 
         if opts.this().is_some() {
             bail_span!(
@@ -2041,10 +2490,7 @@ impl MacroParse<&ClassMarker> for &mut syn::ImplItemFn {
         }
 
         let comments = extract_doc_comments(&self.attrs);
-        // `slice_to_array` is meaningless on exported impl-block methods (the
-        // attribute only changes the outgoing-argument codegen for imported
-        // functions), so we always pass `false` here.
-        let args_attrs: Vec<FnArgAttrs> = extract_args_attrs(&mut self.sig, false)?;
+        let args_attrs: Vec<FnArgAttrs> = extract_args_attrs(&mut self.sig, None)?;
         let (function, method_self) = function_from_decl(
             &self.sig.ident,
             &opts,
@@ -2061,6 +2507,34 @@ impl MacroParse<&ClassMarker> for &mut syn::ImplItemFn {
             let kind = operation_kind(&opts);
             ast::MethodKind::Operation(ast::Operation { is_static, kind })
         };
+
+        if function.jspi {
+            match &method_kind {
+                ast::MethodKind::Constructor => {
+                    if let Some(span) = opts.jspi() {
+                        return Err(Diagnostic::span_error(
+                            *span,
+                            "`jspi` cannot be used on constructors",
+                        ));
+                    }
+                }
+                ast::MethodKind::Operation(ast::Operation { kind, .. }) => match kind {
+                    ast::OperationKind::Getter(_)
+                    | ast::OperationKind::Setter(_)
+                    | ast::OperationKind::IndexingGetter
+                    | ast::OperationKind::IndexingSetter
+                    | ast::OperationKind::IndexingDeleter => {
+                        if let Some(span) = opts.jspi() {
+                            return Err(Diagnostic::span_error(
+                                *span,
+                                "`jspi` cannot be used on getters or setters",
+                            ));
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
 
         // Validate that js_namespace is not used on methods
         if let Some((_, span)) = opts.js_namespace() {
@@ -2507,6 +2981,7 @@ impl MacroParse<BindgenAttrs> for syn::ItemConst {
 impl MacroParse<BindgenAttrs> for syn::ItemForeignMod {
     fn macro_parse(self, program: &mut ast::Program, opts: BindgenAttrs) -> Result<(), Diagnostic> {
         let mut errors = Vec::new();
+        let import_start = program.imports.len();
         if let Some(other) = self.abi.name.filter(|l| l.value() != "C") {
             errors.push(err_span!(
                 other,
@@ -2517,37 +2992,185 @@ impl MacroParse<BindgenAttrs> for syn::ItemForeignMod {
         let module = module_from_opts(program, &opts)
             .map_err(|e| errors.push(e))
             .unwrap_or_default();
-        let slice_to_array = opts.slice_to_array().is_some();
+        let seq_values = seq_values(&opts).unwrap_or_else(|diagnostic| {
+            errors.push(diagnostic);
+            [None; 2]
+        });
+        let generic_per_mono = opts.experimental_generic_mono().is_some();
+        let block_types = block_types(&self.items);
         for item in self.items.into_iter() {
             let ctx = ForeignItemCtx {
                 module: module.clone(),
                 js_namespace: js_namespace.clone(),
-                slice_to_array,
+                seq_values,
+                generic_per_mono,
+                block_types: &block_types,
             };
             if let Err(e) = item.macro_parse(program, ctx) {
                 errors.push(e);
             }
         }
+        add_class_cfg_to_function_shims(&mut program.imports[import_start..]);
         Diagnostic::from_vec(errors)?;
         opts.check_used();
         Ok(())
     }
 }
 
-struct ForeignItemCtx {
-    module: Option<ast::ImportModule>,
-    js_namespace: Option<JsNamespace>,
-    /// Block-level `slice_to_array` flag inherited by every foreign
-    /// function inside the `extern "C"` block. Per-fn / per-arg
-    /// `slice_to_array` ORs on top of this.
-    slice_to_array: bool,
+fn add_class_cfg_to_function_shims(imports: &mut [ast::Import]) {
+    let mut type_cfgs = HashMap::<String, Vec<Vec<String>>>::new();
+    for import in imports.iter() {
+        let ast::ImportKind::Type(type_) = &import.kind else {
+            continue;
+        };
+        let mut cfg = crate::cfg_gate_attrs(&type_.attrs)
+            .iter()
+            .map(ToTokens::to_token_stream)
+            .map(|tokens| tokens.to_string())
+            .collect::<Vec<_>>();
+        cfg.sort();
+        type_cfgs
+            .entry(type_.rust_name.unraw().to_string())
+            .or_default()
+            .push(cfg);
+    }
+
+    for import in imports {
+        let ast::ImportKind::Function(function) = &mut import.kind else {
+            continue;
+        };
+        let ast::ImportFunctionKind::Method { ty, kind, .. } = &function.kind else {
+            continue;
+        };
+        let syn::Type::Path(syn::TypePath {
+            attrs: _,
+            qself: None,
+            path,
+        }) = get_ty(ty)
+        else {
+            continue;
+        };
+        let is_constructor = matches!(kind, ast::MethodKind::Constructor);
+        let is_local_path = path.leading_colon.is_none()
+            && (path.segments.len() == 1
+                || path
+                    .segments
+                    .first()
+                    .is_some_and(|segment| segment.ident == "self" || segment.ident == "crate"));
+        if !is_constructor && !is_local_path {
+            continue;
+        }
+        let Some(name) = path
+            .segments
+            .last()
+            .map(|segment| segment.ident.unraw().to_string())
+        else {
+            continue;
+        };
+        let Some(candidates) = type_cfgs.get_mut(&name) else {
+            continue;
+        };
+        if candidates.iter().any(Vec::is_empty) {
+            continue;
+        }
+        candidates.sort();
+        let old_shim = function.shim.to_string();
+        let hash = ShortHash((&old_shim, &*candidates));
+        function.shim = Ident::new(&format!("{old_shim}_{hash}"), function.shim.span());
+    }
 }
 
-impl MacroParse<ForeignItemCtx> for syn::ForeignItem {
+/// The JS class of each type imported by an `extern "C"` block, keyed by its
+/// Rust identifier: its `js_name` and its own `js_namespace`, if any. A type
+/// declared more than once (e.g. under different `#[cfg]`s) with differing JS
+/// classes maps to `None`, since it is then ambiguous which one is meant.
+type BlockTypes = HashMap<String, Option<(String, Option<Vec<String>>)>>;
+
+/// Collects the [`BlockTypes`] of an `extern "C"` block's items.
+fn block_types(items: &[syn::ForeignItem]) -> BlockTypes {
+    let mut types = BlockTypes::new();
+    for item in items {
+        let syn::ForeignItem::Type(t) = item else {
+            continue;
+        };
+        // Only peek at the attributes here: the type's own conversion parses
+        // them again, and reports any errors and unused attributes.
+        let Ok(opts) = BindgenAttrs::find(&mut t.attrs.clone()) else {
+            continue;
+        };
+        let class = match opts.js_name() {
+            Some((js_name, _)) if is_computed_key(js_name) => None,
+            Some((js_name, _)) => Some(js_name.to_string()),
+            None => Some(t.ident.unraw().to_string()),
+        }
+        .map(|js_name| (js_name, opts.js_namespace().map(|(ns, _)| ns.0)));
+        for (used, _) in opts.attrs.iter() {
+            used.set(true);
+        }
+        opts.check_used();
+        let Some(class) = class else {
+            continue;
+        };
+        types
+            .entry(t.ident.unraw().to_string())
+            .and_modify(|existing| {
+                if existing.as_ref() != Some(&class) {
+                    *existing = None;
+                }
+            })
+            .or_insert(Some(class));
+    }
+    types
+}
+
+/// Returns the JS class of the type `path` names, when it is the bare Rust
+/// identifier of a type imported by the same `extern "C"` block. Methods,
+/// static methods and constructors without a `js_class` then bind to the
+/// type's `js_name`, and to its `js_namespace` unless they have their own.
+fn block_type_class(
+    block_types: &BlockTypes,
+    path: &syn::Path,
+    js_namespace: &mut Option<Vec<String>>,
+) -> Option<String> {
+    if path.leading_colon.is_some() || path.segments.len() != 1 {
+        return None;
+    }
+    let (js_name, type_namespace) = block_types
+        .get(&path.segments[0].ident.unraw().to_string())?
+        .as_ref()?;
+    if js_namespace.is_none() {
+        js_namespace.clone_from(type_namespace);
+    }
+    Some(js_name.clone())
+}
+
+struct ForeignItemCtx<'a> {
+    module: Option<ast::ImportModule>,
+    js_namespace: Option<JsNamespace>,
+    /// Block-level `slice = ..` / `vec = ..` values inherited by every foreign
+    /// function inside the `extern "C"` block. A per-fn or per-arg attribute
+    /// overrides each.
+    seq_values: SeqValues,
+    /// Block-level `experimental_generic_mono` flag inherited by every *generic* foreign
+    /// function inside the `extern "C"` block, opting them onto the
+    /// per-monomorphisation codegen path. A per-fn `experimental_generic_mono` ORs on
+    /// top of this.
+    ///
+    /// Like the slice mode, this is a no-op where it cannot apply: the
+    /// per-mono path requires at least one type parameter, so a non-generic
+    /// function in the block keeps the ordinary single-shim path instead of
+    /// being rejected. That lets one block hold both generic and non-generic
+    /// imports.
+    generic_per_mono: bool,
+    /// The types imported by the `extern "C"` block, see [`BlockTypes`].
+    block_types: &'a BlockTypes,
+}
+
+impl<'a> MacroParse<ForeignItemCtx<'a>> for syn::ForeignItem {
     fn macro_parse(
         mut self,
         program: &mut ast::Program,
-        ctx: ForeignItemCtx,
+        ctx: ForeignItemCtx<'a>,
     ) -> Result<(), Diagnostic> {
         let item_opts = {
             let attrs = match self {
@@ -2575,13 +3198,25 @@ impl MacroParse<ForeignItemCtx> for syn::ForeignItem {
             BindgenAttrs::find(attrs)?
         };
 
-        let js_namespace = item_opts
+        // Put the full namespace path in one attribute.
+        if ctx.js_namespace.is_some() {
+            if let Some((_, spans)) = item_opts.js_namespace() {
+                return Err(Diagnostic::span_error(
+                    spans[0],
+                    "`js_namespace` cannot be set on both an `extern` block and an item \
+                     inside it; write the full path on one of them, e.g. \
+                     `js_namespace = [\"a\", \"b\"]`",
+                ));
+            }
+        }
+        let mut js_namespace = item_opts
             .js_namespace()
             .map(|(s, _)| s)
             .or(ctx.js_namespace)
             .map(|s| s.0);
         let module = ctx.module;
-        let block_slice_to_array = ctx.slice_to_array;
+        let block_seq_values = ctx.seq_values;
+        let block_generic_per_mono = ctx.generic_per_mono;
         let reexport = item_opts.reexport().cloned();
 
         // Symbol-form `js_name` on a free imported function only makes sense
@@ -2608,11 +3243,21 @@ impl MacroParse<ForeignItemCtx> for syn::ForeignItem {
         }
 
         let kind = match self {
-            syn::ForeignItem::Fn(f) => {
-                f.convert((program, item_opts, &module, block_slice_to_array))?
+            syn::ForeignItem::Fn(f) => f.convert((
+                program,
+                item_opts,
+                &module,
+                block_seq_values,
+                block_generic_per_mono,
+                &mut js_namespace,
+                ctx.block_types,
+            ))?,
+            syn::ForeignItem::Type(t) => {
+                t.convert((program, item_opts, &module, js_namespace.as_deref()))?
             }
-            syn::ForeignItem::Type(t) => t.convert((program, item_opts))?,
-            syn::ForeignItem::Static(s) => s.convert((program, item_opts, &module))?,
+            syn::ForeignItem::Static(s) => {
+                s.convert((program, item_opts, &module, js_namespace.as_deref()))?
+            }
             _ => panic!("only foreign functions/types allowed for now"),
         };
 
@@ -2721,6 +3366,96 @@ pub fn module_from_opts(
     Ok(module)
 }
 
+/// Returns the contents of the `inline_js` snippet an import comes from.
+///
+/// Every `#[wasm_bindgen]` invocation parses into its own `Program`, so the
+/// snippet of each `inline_js` extern block is `ImportModule::Inline(0)`. The
+/// index alone therefore can't tell two snippets apart, and shim names hash
+/// the snippet contents instead, as `Program::link_function_name` does.
+fn inline_js_snippet<'a>(
+    program: &'a ast::Program,
+    module: &Option<ast::ImportModule>,
+) -> Option<&'a str> {
+    match module {
+        Some(ast::ImportModule::Inline(idx)) => Some(&program.inline_js[*idx]),
+        _ => None,
+    }
+}
+
+/// The parts of an imported function's binding that change the generated JS
+/// but not its signature, module or namespace.
+struct ImportCallStyle<'a> {
+    catch: bool,
+    variadic: bool,
+    r#final: bool,
+    suspending: bool,
+    generic_per_mono: bool,
+    /// The kind of method, unless this is a plain function or method call.
+    method_kind: Option<&'a ast::MethodKind>,
+    /// The indices of the arguments passed with `slice_to_array`.
+    slice_to_array: Vec<usize>,
+    /// Every other `slice` / `vec` mode, by argument index.
+    seq_modes: Vec<(usize, ast::SeqMode)>,
+    /// The JS name, if the shim name can't spell it.
+    js_name: Option<&'a String>,
+}
+
+/// Written by hand rather than derived so that the `slice` / `vec` modes
+/// contribute to the hash only when used: shim names of imports predating
+/// them stay unchanged. `slice = array` hashes apart from `slice_to_array`,
+/// since the two differ on `Clamped` arguments and in validation.
+impl Hash for ImportCallStyle<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let Self {
+            catch,
+            variadic,
+            r#final,
+            suspending,
+            generic_per_mono,
+            method_kind,
+            slice_to_array,
+            seq_modes,
+            js_name,
+        } = self;
+        (
+            catch,
+            variadic,
+            r#final,
+            suspending,
+            generic_per_mono,
+            method_kind,
+            slice_to_array,
+            js_name,
+        )
+            .hash(state);
+        if !seq_modes.is_empty() {
+            seq_modes.hash(state);
+        }
+    }
+}
+
+impl ImportCallStyle<'_> {
+    /// Whether this is a plain call, with none of the attributes above.
+    fn is_plain(&self) -> bool {
+        let Self {
+            catch,
+            variadic,
+            r#final,
+            suspending,
+            generic_per_mono,
+            method_kind,
+            slice_to_array,
+            seq_modes,
+            js_name,
+        } = self;
+        !(*catch || *variadic || *r#final || *suspending || *generic_per_mono)
+            && method_kind.is_none()
+            && slice_to_array.is_empty()
+            && seq_modes.is_empty()
+            && js_name.is_none()
+    }
+}
+
 /// Get the first type parameter of a generic type, errors on incorrect input.
 fn extract_first_ty_param(ty: Option<&syn::Type>) -> Result<Option<syn::Type>, Diagnostic> {
     let t = match ty {
@@ -2729,6 +3464,7 @@ fn extract_first_ty_param(ty: Option<&syn::Type>) -> Result<Option<syn::Type>, D
     };
     let path = match *get_ty(t) {
         syn::Type::Path(syn::TypePath {
+            attrs: _,
             qself: None,
             ref path,
         }) => path,
@@ -2873,7 +3609,7 @@ fn validate_generic_type_param_bound(bound: &syn::TypeParamBound) -> Result<(), 
     match bound {
         syn::TypeParamBound::Trait(trait_bound) => {
             // Higher-ranked trait bounds (for<'a>) are now supported
-            if let syn::TraitBoundModifier::Maybe(question) = trait_bound.modifier {
+            if let Some(question) = &trait_bound.maybe {
                 bail_generic_unsupported(question)?;
             }
         }
@@ -2930,9 +3666,12 @@ pub fn reset_attrs_used() {
         state.parsed.set(0);
         state.checks.set(0);
         state.unused_attrs.borrow_mut().clear();
+        state.conflicting_attrs.borrow_mut().clear();
     })
 }
 
+/// Emits the unused attribute errors and warnings, and the warnings about
+/// conflicting options.
 pub fn check_unused_attrs(tokens: &mut TokenStream) {
     ATTRS.with(|state| {
         assert_eq!(state.parsed.get(), state.checks.get());
@@ -2953,30 +3692,96 @@ pub fn check_unused_attrs(tokens: &mut TokenStream) {
                 };
             });
         }
+        for ConflictState { ignored, used } in &*state.conflicting_attrs.borrow() {
+            let note = format!(
+                "`{ignored}` conflicts with `{used}` and is ignored; \
+                 conflicting options will be an error in the next major version"
+            );
+            tokens.extend(quote::quote_spanned! { ignored.span() =>
+                const _: () = {
+                    #[deprecated(note = #note)]
+                    const fn #ignored() {}
+                    #ignored();
+                };
+            });
+        }
     })
 }
 
+/// Picks the operation kind from the `this`, `getter`, `setter` and
+/// `indexing_*` options, and records a warning for each of them that is
+/// ignored. If more than one is set, the last one in this order is used.
+// TODO(next major): make conflicting options an error instead.
 fn operation_kind(opts: &BindgenAttrs) -> ast::OperationKind {
-    let mut operation_kind = ast::OperationKind::Regular;
-    if opts.this().is_some() {
-        operation_kind = ast::OperationKind::RegularThis;
+    let (kind, conflicts) = pick_operation_kind(opts);
+    ATTRS.with(|state| state.conflicting_attrs.borrow_mut().extend(conflicts));
+    kind
+}
+
+/// Like [`operation_kind`], but returns the ignored options instead of
+/// recording warnings for them.
+fn pick_operation_kind(opts: &BindgenAttrs) -> (ast::OperationKind, Vec<ConflictState>) {
+    // The first use of each option that is set, with its rank in the order
+    // above.
+    let mut found = Vec::new();
+    let mut winner = None;
+    for (used, attr) in &opts.attrs {
+        let (rank, name, span, kind) = match attr {
+            BindgenAttr::This(span) => (0, "this", span, ast::OperationKind::RegularThis),
+            BindgenAttr::Getter(span, property) => (
+                1,
+                "getter",
+                span,
+                ast::OperationKind::Getter(property.clone()),
+            ),
+            BindgenAttr::Setter(span, property) => (
+                2,
+                "setter",
+                span,
+                ast::OperationKind::Setter(property.clone()),
+            ),
+            BindgenAttr::IndexingGetter(span) => (
+                3,
+                "indexing_getter",
+                span,
+                ast::OperationKind::IndexingGetter,
+            ),
+            BindgenAttr::IndexingSetter(span) => (
+                4,
+                "indexing_setter",
+                span,
+                ast::OperationKind::IndexingSetter,
+            ),
+            BindgenAttr::IndexingDeleter(span) => (
+                5,
+                "indexing_deleter",
+                span,
+                ast::OperationKind::IndexingDeleter,
+            ),
+            _ => continue,
+        };
+        // As with the other options, only the first use of each one is read,
+        // so a repeat stays unused.
+        if !found.iter().any(|&(r, _, _)| r == rank) {
+            used.set(true);
+            if winner.as_ref().map_or(true, |&(r, _, _)| rank > r) {
+                winner = Some((rank, name, kind));
+            }
+            found.push((rank, name, *span));
+        }
     }
-    if let Some(g) = opts.getter() {
-        operation_kind = ast::OperationKind::Getter(g.clone());
-    }
-    if let Some(s) = opts.setter() {
-        operation_kind = ast::OperationKind::Setter(s.clone());
-    }
-    if opts.indexing_getter().is_some() {
-        operation_kind = ast::OperationKind::IndexingGetter;
-    }
-    if opts.indexing_setter().is_some() {
-        operation_kind = ast::OperationKind::IndexingSetter;
-    }
-    if opts.indexing_deleter().is_some() {
-        operation_kind = ast::OperationKind::IndexingDeleter;
-    }
-    operation_kind
+    let Some((rank, used, kind)) = winner else {
+        return (ast::OperationKind::Regular, Vec::new());
+    };
+    let conflicts = found
+        .into_iter()
+        .filter(|&(r, _, _)| r != rank)
+        .map(|(_, name, span)| ConflictState {
+            ignored: Ident::new(name, span),
+            used,
+        })
+        .collect();
+    (kind, conflicts)
 }
 
 pub fn link_to(opts: BindgenAttrs) -> Result<ast::LinkToModule, Diagnostic> {
@@ -3072,5 +3877,96 @@ mod tests {
         assert_eq!(try_unescape("hello\\u{0}").unwrap(), "hello\0");
         assert_eq!(try_unescape("hello\\u{000000}").unwrap(), "hello\0");
         assert_eq!(try_unescape("hello\\u{0000000}"), None);
+    }
+
+    /// Return the namespace for each parsed import.
+    fn import_namespaces(
+        block_opts: proc_macro2::TokenStream,
+        block: syn::ItemForeignMod,
+    ) -> Result<Vec<Option<Vec<String>>>, super::Diagnostic> {
+        use super::{ast, BindgenAttrs, MacroParse};
+
+        let opts: BindgenAttrs = syn::parse2(block_opts).unwrap();
+        let mut program = ast::Program::default();
+        block.macro_parse(&mut program, opts)?;
+        Ok(program
+            .imports
+            .into_iter()
+            .map(|import| import.js_namespace)
+            .collect())
+    }
+
+    fn ns(segments: &[&str]) -> Option<Vec<String>> {
+        Some(segments.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn js_namespace_only_on_block() {
+        let namespaces = import_namespaces(
+            quote::quote! { js_namespace = ["a"] },
+            syn::parse_quote! {
+                extern "C" {
+                    fn my_function();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(namespaces, vec![ns(&["a"])]);
+    }
+
+    #[test]
+    fn js_namespace_only_on_item() {
+        let namespaces = import_namespaces(
+            quote::quote! {},
+            syn::parse_quote! {
+                extern "C" {
+                    #[wasm_bindgen(js_namespace = ["b"])]
+                    fn my_function();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(namespaces, vec![ns(&["b"])]);
+    }
+
+    #[test]
+    fn js_namespace_absent_everywhere() {
+        let namespaces = import_namespaces(
+            quote::quote! {},
+            syn::parse_quote! {
+                extern "C" {
+                    fn my_function();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(namespaces, vec![None]);
+    }
+
+    /// Counts the warnings about conflicting options in an expansion.
+    fn conflict_warnings(attr: proc_macro2::TokenStream, item: proc_macro2::TokenStream) -> usize {
+        let tokens = crate::expand(attr, item).unwrap();
+        tokens.to_string().matches("conflicts with").count()
+    }
+
+    #[test]
+    fn conflicting_options_warn_once_with_js_name() {
+        // `js_name` makes `function_from_decl` read the operation kind as well.
+        let import = conflict_warnings(
+            quote::quote! {},
+            quote::quote! {
+                extern "C" {
+                    type Foo;
+                    #[wasm_bindgen(method, getter, setter, js_name = renamed)]
+                    fn set_renamed(this: &Foo, value: u32);
+                }
+            },
+        );
+        assert_eq!(import, 1);
+        let export = conflict_warnings(
+            quote::quote! { getter, setter, js_name = renamed },
+            quote::quote! { pub fn set_renamed(value: u32) {} },
+        );
+        assert_eq!(export, 1);
     }
 }

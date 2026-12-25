@@ -7,11 +7,11 @@
     <a href="https://docs.rs/raw-window-metal">
       <img src="https://docs.rs/raw-window-metal/badge.svg?style=flat-square" alt="docs">
     </a>
-    <a href="https://github.com/norse-rs/raw-window-metal/actions">
-      <img src="https://github.com/norse-rs/raw-window-metal/workflows/macos/badge.svg?style=flat" alt="ci - macos">
+    <a href="https://github.com/rust-windowing/raw-window-metal/actions">
+      <img src="https://github.com/rust-windowing/raw-window-metal/workflows/macos/badge.svg?style=flat" alt="ci - macos">
     </a>
-    <a href="https://github.com/norse-rs/raw-window-metal/actions">
-      <img src="https://github.com/norse-rs/raw-window-metal/workflows/ios/badge.svg?style=flat" alt="ci - ios">
+    <a href="https://github.com/rust-windowing/raw-window-metal/actions">
+      <img src="https://github.com/rust-windowing/raw-window-metal/workflows/ios/badge.svg?style=flat" alt="ci - ios">
     </a>
     <br>
     <a href="LICENSE-MIT">
@@ -24,14 +24,14 @@
 
 Interoperability library for Metal and [`raw-window-handle`](https://github.com/rust-windowing/raw-window-handle) for surface creation.
 
-```toml
-raw-window-metal = "0.4"
-```
-
 `CAMetalLayer` is the common entrypoint for graphics APIs (e.g `gfx` or `MoltenVK`), but the handles provided by window libraries may not include such a layer.
 This library may extract either this layer or allocate a new one.
 
-Code is mostly extracted from the `gfx-backend-metal` crate.
+```console
+cargo add raw-window-metal
+```
+
+See [the docs](https://docs.rs/raw-window-metal) for examples and further information.
 
 ## License
 

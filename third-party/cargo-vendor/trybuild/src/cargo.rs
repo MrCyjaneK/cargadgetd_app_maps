@@ -4,10 +4,12 @@ use crate::manifest::Name;
 use crate::run::Project;
 use crate::rustflags;
 use serde_derive::Deserialize;
+use std::ffi::OsStr;
 use std::fs::File;
+use std::io::{self, IsTerminal as _};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
-use std::{env, io, iter};
+use std::{env, iter, thread};
 use target_tuple::TARGET;
 
 #[derive(Deserialize)]
@@ -40,7 +42,7 @@ fn cargo(project: &Project) -> Command {
     cargo_with_rustflags(project, &[])
 }
 
-fn cargo_with_rustflags(project: &Project, extra_rustflags: &[&'static str]) -> Command {
+fn cargo_with_rustflags(project: &Project, extra_rustflags: &[&str]) -> Command {
     let mut cmd = raw_cargo();
     cmd.current_dir(&project.dir);
     cmd.envs(cargo_target_dir(project));
@@ -48,7 +50,11 @@ fn cargo_with_rustflags(project: &Project, extra_rustflags: &[&'static str]) -> 
     cmd.env("CARGO_INCREMENTAL", "0");
     cmd.arg("--offline");
 
-    let rustflags = rustflags::toml(extra_rustflags);
+    if color() {
+        cmd.arg(r#"--config=term.color="always""#);
+    }
+
+    let rustflags = rustflags::toml(project, extra_rustflags);
     cmd.arg(format!("--config=build.rustflags={rustflags}"));
     cmd.arg(format!("--config=target.{TARGET}.rustflags={rustflags}"));
 
@@ -60,6 +66,19 @@ fn cargo_target_dir(project: &Project) -> impl Iterator<Item = (&'static str, Pa
         "CARGO_TARGET_DIR",
         path!(project.target_dir / "tests" / "trybuild"),
     ))
+}
+
+pub(crate) fn zthreads_supported(project: &Project) -> bool {
+    let Ok(output) = cargo_with_rustflags(project, &["-Zthreads=1", "--print=xxx"])
+        .arg("rustc")
+        .output()
+    else {
+        return false;
+    };
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    stderr.contains("unknown print request: `xxx`")
+        && !stderr.contains("the option `Z` is only accepted on the nightly compiler")
 }
 
 pub(crate) fn manifest_dir() -> Result<Directory> {
@@ -92,6 +111,8 @@ pub(crate) fn build_dependencies(project: &mut Project) -> Result<()> {
         }
     }
 
+    project.zthreads = zthreads_supported(project);
+
     let mut command = cargo(project);
     command
         .arg(if project.has_pass { "build" } else { "check" })
@@ -100,7 +121,21 @@ pub(crate) fn build_dependencies(project: &mut Project) -> Result<()> {
         .arg(&project.name)
         .args(features(project));
 
-    let status = command.status().map_err(Error::Cargo)?;
+    let status = if let Ok((mut pipe_reader, pipe_writer)) = io::pipe() {
+        command.stderr(pipe_writer);
+        let mut child = command.spawn().map_err(Error::Cargo)?;
+        command.stderr(Stdio::null());
+        thread::scope(|s| {
+            s.spawn(move || {
+                let _ = io::copy(&mut pipe_reader, &mut io::stderr());
+            });
+            child.wait()
+        })
+    } else {
+        command.stderr(Stdio::null()).status()
+    };
+
+    let status = status.map_err(Error::Cargo)?;
     if !status.success() {
         return Err(Error::CargoFail);
     }
@@ -126,7 +161,7 @@ pub(crate) fn build_test(project: &Project, name: &Name) -> Result<Output> {
         .stderr(Stdio::null())
         .status();
 
-    cargo_with_rustflags(project, &["--diagnostic-width=140"])
+    cargo(project)
         .arg(if project.has_pass { "build" } else { "check" })
         .args(target())
         .arg("--bin")
@@ -149,7 +184,7 @@ pub(crate) fn build_all_tests(project: &Project) -> Result<Output> {
         .stderr(Stdio::null())
         .status();
 
-    cargo_with_rustflags(project, &["--diagnostic-width=140"])
+    cargo(project)
         .arg(if project.has_pass { "build" } else { "check" })
         .args(target())
         .arg("--bins")
@@ -219,4 +254,22 @@ fn target() -> Vec<&'static str> {
     } else {
         vec!["--target", TARGET]
     }
+}
+
+fn color() -> bool {
+    if !io::stderr().is_terminal() {
+        return false;
+    }
+
+    if let Some(no_color) = env::var_os("NO_COLOR")
+        && !no_color.is_empty()
+    {
+        return false;
+    }
+
+    if env::var_os("TERM").as_deref() == Some(OsStr::new("dumb")) {
+        return false;
+    }
+
+    true
 }

@@ -55,7 +55,7 @@ pub const F_GETFD: usize = 1;
 pub const F_SETFD: usize = 2;
 pub const F_GETFL: usize = 3;
 pub const F_SETFL: usize = 4;
-pub const F_DUPFD_CLOEXEC: usize = 1030;
+pub const F_GET_SCHEMEID: usize = 0x1000 | 1;
 
 pub const FUTEX_WAIT: usize = 0;
 pub const FUTEX_WAKE: usize = 1;
@@ -192,7 +192,6 @@ pub const O_SHLOCK: usize = 0x0010_0000;
 pub const O_EXLOCK: usize = 0x0020_0000;
 pub const O_ASYNC: usize = 0x0040_0000;
 pub const O_FSYNC: usize = 0x0080_0000;
-pub const O_CLOEXEC: usize = 0x0100_0000;
 pub const O_CREAT: usize = 0x0200_0000;
 pub const O_TRUNC: usize = 0x0400_0000;
 pub const O_EXCL: usize = 0x0800_0000;
@@ -225,10 +224,12 @@ pub enum ContextStatus {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
+#[allow(clippy::enum_clike_unportable_variant)]
 pub enum ContextVerb {
     Stop = 1,
     Unstop = 2,
     Interrupt = 3,
+    // XXX: false positive: https://github.com/rust-lang/rust-clippy/issues/8043
     ForceKill = usize::MAX,
 }
 impl ContextVerb {
@@ -246,12 +247,38 @@ impl ContextVerb {
 // NOT ABI STABLE!
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
+pub enum AddrSpaceVerb {
+    MmapMin = 255,
+}
+impl AddrSpaceVerb {
+    pub fn try_from_raw(verb: u8) -> Option<Self> {
+        Some(match verb {
+            255 => Self::MmapMin,
+
+            _ => return None,
+        })
+    }
+}
+
+// NOT ABI STABLE!
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum ProcSchemeVerb {
+    RegsInt = 250,
+    RegsFloat = 251,
+    RegsEnv = 252,
+    SchedAffinity = 253,
+    Start = 254,
     Iopl = 255,
 }
 impl ProcSchemeVerb {
     pub fn try_from_raw(verb: u8) -> Option<Self> {
         Some(match verb {
+            250 => Self::RegsInt,
+            251 => Self::RegsFloat,
+            252 => Self::RegsEnv,
+            253 => Self::SchedAffinity,
+            254 => Self::Start,
             255 => Self::Iopl,
             _ => return None,
         })
@@ -262,14 +289,59 @@ impl ProcSchemeVerb {
 pub enum FileTableVerb {
     Close = 1,
     Dup2 = 2,
-    CloseCloExec = 3,
+    Reserved1 = 3,
+    Resize = 4,
+    Refresh = 5,
+    Move = 6,
+    Swap = 7,
 }
 impl FileTableVerb {
     pub fn try_from_raw(value: u8) -> Option<Self> {
         Some(match value {
             1 => Self::Close,
             2 => Self::Dup2,
-            3 => Self::CloseCloExec,
+            3 => Self::Reserved1,
+            4 => Self::Resize,
+            5 => Self::Refresh,
+            6 => Self::Move,
+            7 => Self::Swap,
+            _ => return None,
+        })
+    }
+}
+
+/// NOT ABI-STABLE!
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u64)]
+pub enum AcpiVerb {
+    // copies the rsdt/xsdt to the payload buffer (the number of bytes that fit), and returns the
+    // rsdt/xsdt length regardless
+    ReadRxsdt = 1,
+    // no payload, just returns 0 or 1
+    CheckShutdown = 2,
+    // reads and/or writes from/to an MSR specified in metadata[1], where the data is passed in
+    // `payload`.
+    Msr = 3,
+}
+impl AcpiVerb {
+    pub const fn try_from_raw(value: u64) -> Option<Self> {
+        Some(match value {
+            1 => Self::ReadRxsdt,
+            2 => Self::CheckShutdown,
+            3 => Self::Msr,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NumaVerb {
+    MemPolicy = 1,
+}
+impl NumaVerb {
+    pub fn try_from_raw(value: u64) -> Option<Self> {
+        Some(match value {
+            1 => Self::MemPolicy,
             _ => return None,
         })
     }
@@ -392,6 +464,9 @@ bitflags! {
         /// has absolutely no effect on which signals are blocked etc. Meant to be used for
         /// short-lived critical sections inside libc.
         const INHIBIT_DELIVERY = 1;
+        /// Indicates userspace is running an exception handler, which means any new synchronous
+        /// exception will result in the termination of the current context ("double fault").
+        const HANDLING_EXCEPTION = 2;
     }
 }
 bitflags! {
@@ -423,8 +498,15 @@ bitflags! {
         /// Call is a standard fs call, with metadata defined in `StdFsCallMeta`
         const STD_FS = 1 << 16;
 
-        /// Call is taking multiple fds as an argument
-        const MULTIPLE_FDS = 1 << 17;
+        // reserved: 1 << 17
+
+        /// Allow current timeslice to be lent out to the callee, which will have a preference of
+        /// switching back to this context until the current timeslice is exhausted, after which
+        /// the scheduler will continue as if it was switching away from this context.
+        const ALLOW_DIRECT_SWITCH = 1 << 18;
+
+        /// Call is taking multiple fds, syscall5 variant.
+        const MULTIPLE_FDS2 = 1 << 19;
     }
 }
 
@@ -441,11 +523,13 @@ pub enum StdFsCallKind {
     Ftruncate = 7,
     Futimens = 8,
     // 9 reserved in fscall RFC
-    // Unlinkat = 10,
+    Unlinkat = 10,
     Relpathat = 11,
     Lock = 12,
     Unlock = 13,
     GetLock = 14,
+    Frenameat = 15,
+    Flinkat = 16,
 }
 
 impl StdFsCallKind {
@@ -463,11 +547,13 @@ impl StdFsCallKind {
             7 => Ftruncate,
             8 => Futimens,
             // 9 reserved in fscall RFC
-            // 10 => Unlinkat,
+            10 => Unlinkat,
             11 => Relpathat,
             12 => Lock,
             13 => Unlock,
             14 => GetLock,
+            15 => Frenameat,
+            16 => Flinkat,
             _ => return None,
         })
     }

@@ -17,6 +17,30 @@ externs! {
     }
 }
 
+// Replaced by the CLI with an `i32.const` of the first table slot after the
+// fixed ones: `JSIDX_RESERVED` plus the number of `static_string` constants.
+// Not declared through `externs!` since `Clone` and `Drop` need a real value
+// natively rather than a panic.
+#[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+#[link(wasm_import_module = "__wbindgen_externref_xform__")]
+extern "C" {
+    fn __wbindgen_externref_statics_end() -> u32;
+}
+
+/// One past the last fixed table slot. Where the intrinsic can't exist there
+/// are no `static_string` slots, and the fixed slots end with the reserved ones.
+#[inline]
+pub(crate) fn statics_end() -> u32 {
+    #[cfg(all(target_family = "wasm", not(target_os = "wasi")))]
+    {
+        let end = unsafe { __wbindgen_externref_statics_end() };
+        debug_assert!(end >= __rt::JSIDX_RESERVED);
+        end
+    }
+    #[cfg(not(all(target_family = "wasm", not(target_os = "wasi"))))]
+    __rt::JSIDX_RESERVED
+}
+
 struct Slab {
     data: Vec<usize>,
     head: usize,
@@ -128,14 +152,20 @@ static HEAP_SLAB: __rt::ThreadLocalWrapper<RefCell<Slab>> =
 
 #[no_mangle]
 pub extern "C" fn __externref_table_alloc() -> u32 {
+    // usage of `try_borrow_mut` thwarts panicking infrastructure (including
+    // `#[track_caller]` location data) in optimized builds
+    //
     // Table indices are always 32-bit, even on wasm64.
-    HEAP_SLAB.0.borrow_mut().alloc() as u32
+    match HEAP_SLAB.0.try_borrow_mut() {
+        Ok(mut slab) => slab.alloc() as u32,
+        Err(_) => internal_error("slab already borrowed"),
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn __externref_table_dealloc(idx: u32) {
     let idx = idx as usize;
-    if idx < __rt::JSIDX_RESERVED as usize {
+    if idx < statics_end() as usize {
         return;
     }
     // clear this value from the table so while the table slot is un-allocated
@@ -143,7 +173,10 @@ pub extern "C" fn __externref_table_dealloc(idx: u32) {
     unsafe {
         __wbindgen_externref_table_set_null(idx as u32);
     }
-    HEAP_SLAB.0.borrow_mut().dealloc(idx)
+    match HEAP_SLAB.0.try_borrow_mut() {
+        Ok(mut slab) => slab.dealloc(idx),
+        Err(_) => internal_error("slab already borrowed"),
+    }
 }
 
 #[no_mangle]
@@ -158,5 +191,8 @@ pub unsafe extern "C" fn __externref_drop_slice(ptr: WasmPtr<JsValue>, len: Wasm
 // Implementation of `__wbindgen_externref_heap_live_count` for when we are using
 // `externref` instead of the JS `heap`.
 pub fn __wbindgen_externref_heap_live_count() -> u32 {
-    HEAP_SLAB.0.borrow_mut().live_count()
+    match HEAP_SLAB.0.try_borrow_mut() {
+        Ok(slab) => slab.live_count(),
+        Err(_) => internal_error("slab already borrowed"),
+    }
 }

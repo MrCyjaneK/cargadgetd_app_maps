@@ -214,6 +214,9 @@ pub struct ImportFunction {
     /// Causes the Builder (See cli-support::js::binding::Builder) to error out if
     /// it finds itself generating code for a function with this signature
     pub assert_no_shim: bool,
+    /// Whether the import should be wrapped with `WebAssembly.Suspending` so
+    /// that calling it from WASM suspends the current fiber.
+    pub suspending: bool,
     /// The kind of function being imported
     pub kind: ImportFunctionKind,
     /// The shim name to use in the generated code. The 'shim' is a function that appears in
@@ -230,6 +233,9 @@ pub struct ImportFunction {
     pub js_sys: Path,
     /// Generic parameters as validated simple type parameters for this function
     pub generics: syn::Generics,
+    /// Opt-in to the experimental per-monomorphisation generic import codegen
+    /// path (interpreter-discovered, marker-terminated) instead of type erasure.
+    pub generic_per_mono: bool,
 }
 
 /// The type of a function being imported
@@ -251,7 +257,7 @@ pub enum ImportFunctionKind {
 
 /// The type of a method
 #[cfg_attr(feature = "extra-traits", derive(Debug, PartialEq, Eq))]
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub enum MethodKind {
     /// A class constructor
     Constructor,
@@ -261,7 +267,7 @@ pub enum MethodKind {
 
 /// The operation performed by a class method
 #[cfg_attr(feature = "extra-traits", derive(Debug, PartialEq, Eq))]
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub struct Operation {
     /// Whether this method is static
     pub is_static: bool,
@@ -271,7 +277,7 @@ pub struct Operation {
 
 /// The kind of operation performed by a method
 #[cfg_attr(feature = "extra-traits", derive(Debug, PartialEq, Eq))]
-#[derive(Clone)]
+#[derive(Clone, Hash)]
 pub enum OperationKind {
     /// A standard method, nothing special
     Regular,
@@ -303,6 +309,8 @@ pub struct ImportStatic {
     pub rust_name: Ident,
     /// The name of this static on the JS side
     pub js_name: String,
+    /// The custom attributes to apply to this static
+    pub attrs: Vec<syn::Attribute>,
     /// Path to wasm_bindgen
     pub wasm_bindgen: Path,
     /// Version of `thread_local`, if any.
@@ -330,6 +338,8 @@ pub struct ImportString {
     pub shim: Ident,
     /// The name of this static on the Rust side
     pub rust_name: Ident,
+    /// The custom attributes to apply to this static
+    pub attrs: Vec<syn::Attribute>,
     /// Path to wasm_bindgen
     pub wasm_bindgen: Path,
     /// Path to js_sys
@@ -440,6 +450,19 @@ pub struct DynamicUnion {
     pub wasm_bindgen: Path,
 }
 
+/// Which tokio runtime a `#[wasm_bindgen(experimental_tokio)]` export runs on.
+#[cfg_attr(feature = "extra-traits", derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TokioMode {
+    /// The thread's shared ambient runtime (bare `experimental_tokio`).
+    Ambient,
+    /// A fresh runtime owned by each invocation
+    /// (`experimental_tokio = "isolated"`), so
+    /// its reactor and tasks are isolated from other invocations —
+    /// e.g. multiplexed hosts where I/O must not cross request contexts.
+    Isolated,
+}
+
 /// Information about a function being imported or exported
 #[cfg_attr(feature = "extra-traits", derive(Debug))]
 #[derive(Clone)]
@@ -448,6 +471,8 @@ pub struct Function {
     pub name: String,
     /// The span of the function's name in Rust code
     pub name_span: Span,
+    /// The span of the function's parenthesized argument list
+    pub paren_span: Span,
     /// The arguments to the function
     pub arguments: Vec<FunctionArgumentData>,
     /// The data of return type of the function
@@ -460,6 +485,13 @@ pub struct Function {
     pub r#unsafe: bool,
     /// Whether this is an `async` function
     pub r#async: bool,
+    /// Whether this export should be wrapped with `WebAssembly.promising` so
+    /// it returns a JS Promise and can suspend via JSPI.
+    pub jspi: bool,
+    /// Whether the `experimental_tokio` attribute was applied: drive the
+    /// exported async function on tokio's emscripten event-loop runtime
+    /// instead of `wasm-bindgen-futures`' executor.
+    pub tokio: Option<TokioMode>,
     /// Whether to generate a typescript definition for this function
     pub generate_typescript: bool,
     /// Whether to generate jsdoc documentation for this function
@@ -494,11 +526,51 @@ pub struct FunctionArgumentData {
     pub optional: bool,
     /// Specifies the argument description
     pub desc: Option<String>,
-    /// When set, an `&[T]` (or `Option<&[T]>`) argument is converted to a
-    /// freshly-allocated buffer the JS side observes as a plain `Array`
-    /// rather than a typed array. Only meaningful for outgoing arguments
-    /// (Rust calling JS); ignored on exported functions.
-    pub slice_to_array: bool,
+    /// The `slice = ..` / `vec = ..` modes on an imported function's
+    /// argument, written on it or inherited. Ignored on exported functions.
+    pub seq_modes: Vec<SeqMode>,
+}
+
+/// A sequence argument mode of an imported function. The key names the Rust
+/// shape it applies to and the value what JS receives. Only typed (numeric)
+/// elements have a choice: string and handle elements always reach JS as a
+/// fresh `Array`.
+#[cfg_attr(feature = "extra-traits", derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SeqMode {
+    pub key: SeqKey,
+    pub value: SeqValue,
+    /// Written on the argument rather than inherited, so the CLI validates it
+    /// against the argument's resolved type.
+    pub explicit: bool,
+}
+
+#[cfg_attr(feature = "extra-traits", derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SeqKey {
+    /// `slice = ..`: `&[T]`, `&mut [T]`, `Clamped<&[u8]>`, or an `Option` of
+    /// one.
+    Slice,
+    /// `vec = ..`: `Vec<T>`, `Box<[T]>`, `Clamped<Vec<u8>>`, or an `Option` of
+    /// one.
+    Vec,
+}
+
+#[cfg_attr(feature = "extra-traits", derive(Debug))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SeqValue {
+    /// A live typed array over wasm memory, the `slice` default.
+    // TODO(next major): make `Copy` the `slice` default. Bare `&mut [T]` then
+    // needs copying back after the call, which `check_mut_slice` rejects today.
+    View,
+    /// A fresh typed array, the `vec` default.
+    Copy,
+    /// A fresh plain `Array`.
+    Array,
+    /// The deprecated `slice_to_array`: `slice = array`, kept to its released
+    /// reach of `&[T]` and `Option<&[T]>`.
+    // TODO(next major): remove, along with the `slice_to_array` attribute.
+    SliceToArray,
 }
 
 /// Information about a Struct being exported
@@ -667,11 +739,15 @@ impl Export {
             None => shared::free_function_export_name(&fn_name),
         };
 
-        if let Some(ns) = &self.js_namespace {
+        let name = if let Some(ns) = &self.js_namespace {
             format!("{}__{base_name}", ns.join("__"))
         } else {
             base_name
-        }
+        };
+        // Mangled with the per-crate hash so that same-named exports from
+        // different crates (or crate versions) link cleanly; cli-support
+        // restores the canonical name once the export is matched.
+        crate::hash::crate_mangled_symbol(&name)
     }
 }
 

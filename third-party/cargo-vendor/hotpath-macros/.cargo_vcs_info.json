@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "583fe3d328453c5cad9bcc796dec3c2a700dc4a5"
+  },
+  "path_in_vcs": "crates/hotpath-macros"
+}

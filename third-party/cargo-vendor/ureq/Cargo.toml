@@ -13,7 +13,7 @@
 edition = "2024"
 rust-version = "1.85"
 name = "ureq"
-version = "3.5.0"
+version = "3.5.1"
 authors = [
     "Martin Algesten <martin@algesten.se>",
     "Jacob Hoffman-Andrews <ureq@hoffman-andrews.com>",
@@ -237,7 +237,7 @@ optional = true
 default-features = false
 
 [dependencies.ureq-proto]
-version = "0.6.5"
+version = "0.7.1"
 features = ["client"]
 default-features = false
 

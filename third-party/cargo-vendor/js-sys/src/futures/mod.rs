@@ -32,6 +32,9 @@
 
 extern crate alloc;
 
+#[cfg(not(target_feature = "atomics"))]
+mod jspi;
+
 use crate::Promise;
 use alloc::rc::Rc;
 use core::cell::RefCell;
@@ -87,6 +90,16 @@ mod task {
 /// The `future` will always be run on the next microtask tick even if it
 /// immediately returns `Poll::Ready`.
 ///
+/// # JSPI
+///
+/// When called from within a JSPI context — a `#[wasm_bindgen(jspi)]` export
+/// or a task itself spawned from one — the task's polls are entered through
+/// a `WebAssembly.promising` boundary, so sync code reached from the future
+/// may suspend via [`jspi_block_on_promise`]. The capability is inherited
+/// transitively down the spawn tree; a suspension parks only that task's
+/// poll. In modules that never use JSPI attributes this branch compiles to a
+/// constant and no JSPI machinery is emitted.
+///
 /// # Panics
 ///
 /// This function has the same panic behavior as `future_to_promise`.
@@ -95,15 +108,41 @@ pub fn spawn_local<F>(future: F)
 where
     F: Future<Output = ()> + 'static,
 {
+    #[cfg(not(target_feature = "atomics"))]
+    if jspi::in_context() {
+        jspi::spawn_promising(future);
+        return;
+    }
     task::Task::spawn(future);
 }
 
-struct Inner<T = JsValue> {
-    result: Option<Result<T, JsValue>>,
+/// Suspend the current JSPI execution until `promise` settles, returning the
+/// resolved value as `Ok` or the rejection reason as `Err` — without
+/// blocking the event loop, and without an `async` call chain.
+///
+/// May only be called where a `WebAssembly.promising` frame is on the stack:
+/// within a `#[wasm_bindgen(jspi)]` export, or a task spawned (transitively)
+/// from a JSPI context. Calling it elsewhere throws a `SuspendError` at
+/// runtime.
+///
+/// Promises are eager, so concurrency composes at the promise level: start
+/// several JS calls, then suspend on each or on a `Promise::all` /
+/// `Promise::race` combination. A Rust `Future` is awaited by suspending on
+/// its completion promise: `jspi_block_on_promise(&future_to_promise(fut))`.
+#[cfg(not(target_feature = "atomics"))]
+#[deprecated(note = "JSPI support is experimental and subject to change; \
+            `jspi_block_on_promise` requires a runtime with WebAssembly \
+            JS Promise Integration enabled")]
+pub fn jspi_block_on_promise(promise: &Promise) -> Result<JsValue, JsValue> {
+    jspi::suspend(promise)
+}
+
+struct Inner<T = JsValue, E = JsValue> {
+    result: Option<Result<T, E>>,
     task: Option<Waker>,
     callbacks: Option<(
         Closure<dyn FnMut(T) -> Result<(), JsError>>,
-        Closure<dyn FnMut(JsValue) -> Result<(), JsError>>,
+        Closure<dyn FnMut(E) -> Result<(), JsError>>,
     )>,
 }
 
@@ -114,22 +153,34 @@ struct Inner<T = JsValue> {
 /// `futures` crate and will either succeed or fail depending on what happens
 /// with the JavaScript `Promise`.
 ///
+/// A `JsFuture<T, E>` built from a `Promise<T, E>` resolves to
+/// `Result<T, E>`: the fulfilled value is converted as a `T` and the
+/// rejection reason as an `E`, both unchecked, just as JS could have
+/// settled the promise with anything.
+///
 /// Currently this type is constructed with `JsFuture::from`.
-pub struct JsFuture<T = JsValue> {
-    inner: Rc<RefCell<Inner<T>>>,
+pub struct JsFuture<T = JsValue, E = JsValue> {
+    inner: Rc<RefCell<Inner<T, E>>>,
 }
 
-impl core::panic::UnwindSafe for JsFuture {}
-
-unsafe impl<T> ErasableGeneric for JsFuture<T> {
-    type Repr = JsFuture<JsValue>;
+impl<T: core::panic::UnwindSafe, E: core::panic::UnwindSafe> core::panic::UnwindSafe
+    for JsFuture<T, E>
+{
 }
 
-// Upcast for JsFuture is covariant in T (the success type)
-// JsFuture<T> can upcast to JsFuture<Target> if T: Upcast<Target>
-impl<T, Target> Upcast<JsFuture<Target>> for JsFuture<T> where T: Upcast<Target> {}
+unsafe impl<T, E> ErasableGeneric for JsFuture<T, E> {
+    type Repr = JsFuture<JsValue, JsValue>;
+}
 
-impl<T> fmt::Debug for JsFuture<T> {
+// Covariant in both the success and the rejection type, like `Promise<T, E>`.
+impl<T, E, Target, ErrTarget> Upcast<JsFuture<Target, ErrTarget>> for JsFuture<T, E>
+where
+    T: Upcast<Target>,
+    E: Upcast<ErrTarget>,
+{
+}
+
+impl<T, E> fmt::Debug for JsFuture<T, E> {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "JsFuture {{ ... }}")
     }
@@ -139,8 +190,8 @@ impl<T> fmt::Debug for JsFuture<T> {
 // no layout equivalence with `JsValue` is required at this seam — the
 // per-type `from_abi` does the conversion (e.g. for dynamic unions it
 // runs the variant dispatcher).
-impl<T: FromWasmAbi + 'static> From<Promise<T>> for JsFuture<T> {
-    fn from(js: Promise<T>) -> JsFuture<T> {
+impl<T: FromWasmAbi + 'static, E: FromWasmAbi + 'static> From<Promise<T, E>> for JsFuture<T, E> {
+    fn from(js: Promise<T, E>) -> JsFuture<T, E> {
         // Use the `then` method to schedule two callbacks, one for the
         // resolved value and one for the rejected value. We're currently
         // assuming that JS engines will unconditionally invoke precisely one of
@@ -156,13 +207,13 @@ impl<T: FromWasmAbi + 'static> From<Promise<T>> for JsFuture<T> {
         // have to be self-contained. Through the `Closure::once` and some
         // `Rc`-trickery we can arrange for both instances of `Closure`, and the
         // `Rc`, to all be destroyed once the first one is called.
-        let state = Rc::new(RefCell::new(Inner::<T> {
+        let state = Rc::new(RefCell::new(Inner::<T, E> {
             result: None,
             task: None,
             callbacks: None,
         }));
 
-        fn finish<T>(state: &RefCell<Inner<T>>, val: Result<T, JsValue>) {
+        fn finish<T, E>(state: &RefCell<Inner<T, E>>, val: Result<T, E>) {
             let task = {
                 let mut state = state.borrow_mut();
                 assert!(
@@ -197,7 +248,7 @@ impl<T: FromWasmAbi + 'static> From<Promise<T>> for JsFuture<T> {
 
         let reject = {
             let state = AssertUnwindSafe(state.clone());
-            Closure::once(move |val| {
+            Closure::once(move |val: E| {
                 finish(&*state, Err(val));
                 Ok(())
             })
@@ -211,8 +262,8 @@ impl<T: FromWasmAbi + 'static> From<Promise<T>> for JsFuture<T> {
     }
 }
 
-impl<T> Future for JsFuture<T> {
-    type Output = Result<T, JsValue>;
+impl<T, E> Future for JsFuture<T, E> {
+    type Output = Result<T, E>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
         let mut inner = self.inner.borrow_mut();
@@ -229,11 +280,11 @@ impl<T> Future for JsFuture<T> {
     }
 }
 
-impl<T: FromWasmAbi + 'static> IntoFuture for Promise<T> {
-    type Output = Result<T, JsValue>;
-    type IntoFuture = JsFuture<T>;
+impl<T: FromWasmAbi + 'static, E: FromWasmAbi + 'static> IntoFuture for Promise<T, E> {
+    type Output = Result<T, E>;
+    type IntoFuture = JsFuture<T, E>;
 
-    fn into_future(self) -> JsFuture<T> {
+    fn into_future(self) -> JsFuture<T, E> {
         JsFuture::from(self)
     }
 }
@@ -356,7 +407,6 @@ pub fn future_to_promise_typed<T, F>(future: F) -> Promise<<T as Promising>::Res
 where
     F: Future<Output = Result<T, JsValue>> + 'static,
     T: Promising + FromWasmAbi + JsGeneric,
-    <T as Promising>::Resolution: JsGeneric,
 {
     let mut future = Some(future);
 

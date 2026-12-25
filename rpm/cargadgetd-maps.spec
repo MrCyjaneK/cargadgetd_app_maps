@@ -32,15 +32,12 @@ OSM Scout drive map.
 %build
 set -eu
 src=$(pwd)
-export PATH="/usr/local/cargo/bin:/usr/local/bin:/usr/local/go/bin:${PATH}"
-export RUSTUP_HOME=/usr/local/rustup
+export PATH="/usr/local/bin:/usr/local/go/bin:${PATH}"
 export CARGO_HOME=/usr/local/cargo
 export GOTOOLCHAIN=local
 export GO111MODULE=on
 export GOPROXY=off
 export CGO_ENABLED=1
-# Static Sailfish EGL MapLibre. Rust is in the SDK image. Crates, zlib,
-# libuv, and the ffi submodule are already in the source tree.
 sh third-party/build-sailfish.sh "$src"
 export PKG_CONFIG_PATH="$src/_out/maplibre/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 mkdir -p _out

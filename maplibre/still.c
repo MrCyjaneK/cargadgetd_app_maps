@@ -218,8 +218,7 @@ static void cg_block_sigurg(void) {
 
 static mln_runtime runtime = MLN_HANDLE_NULL;
 static mln_map map = MLN_HANDLE_NULL;
-static mln_graphics_device device = MLN_HANDLE_NULL;
-static mln_render_session session = MLN_HANDLE_NULL;
+static mln_gpu_device device = MLN_HANDLE_NULL;
 static int map_w, map_h;
 static int style_set;
 static char style_id[48];
@@ -232,13 +231,6 @@ static const double kCeilingM = 250000.0;
 
 static void cg_close(void) {
 	mln_diagnostic d = cg_diag();
-	if (session != MLN_HANDLE_NULL) {
-		mln_completion c = cg_completion(0);
-		if (mln_render_session_dispose(session, &c, &d) == MLN_STATUS_OK) {
-			cg_wait();
-		}
-		session = MLN_HANDLE_NULL;
-	}
 	if (map != MLN_HANDLE_NULL) {
 		mln_completion c = cg_completion(0);
 		if (mln_map_release(map, &c, &d) == MLN_STATUS_OK) {
@@ -254,7 +246,7 @@ static void cg_close(void) {
 		runtime = MLN_HANDLE_NULL;
 	}
 	if (device != MLN_HANDLE_NULL) {
-		mln_graphics_device_release(device);
+		mln_handle_dispose(device, NULL);
 		device = MLN_HANDLE_NULL;
 	}
 	style_set = 0;
@@ -278,7 +270,7 @@ static int cg_open(int w, int h) {
 		return -1;
 	}
 
-	mln_map_options opt;
+	mln_map_create_options opt;
 	memset(&opt, 0, sizeof opt);
 	opt.size = sizeof opt;
 	opt.initial_extent.width = (uint32_t)w;
@@ -291,31 +283,31 @@ static int cg_open(int w, int h) {
 		return -1;
 	}
 
-	mln_graphics_device_options go;
+	mln_gpu_device_options go;
 	memset(&go, 0, sizeof go);
 	go.size = sizeof go;
-	go.fields = MLN_GRAPHICS_DEVICE_OPTION_SINGLE_CONTEXT;
-	go.single_context = true;
+	go.fields = MLN_GPU_DEVICE_OPTION_BACKEND | MLN_GPU_DEVICE_OPTION_OPEN_GL_SINGLE_CONTEXT;
+	go.backend = MLN_RENDER_BACKEND_OPEN_GL;
+	go.open_gl_single_context = true;
 	device = MLN_HANDLE_NULL;
-	if (mln_graphics_device_create(&go, &device, &d) != MLN_STATUS_OK) {
+	if (mln_gpu_device_create(&go, &device, &d) != MLN_STATUS_OK) {
 		cg_log("egl context", &d);
 		return -1;
 	}
 	fprintf(stderr, "maps: maplibre egl context created on the still renderer, after plugin load\n");
 
-	mln_graphics_device_texture_descriptor desc;
-	memset(&desc, 0, sizeof desc);
-	desc.size = sizeof desc;
-	desc.extent.width = (uint32_t)w;
-	desc.extent.height = (uint32_t)h;
-	desc.extent.scale_factor = 1.0;
-	mln_render_session_attach_options ao;
+	mln_render_target target;
+	memset(&target, 0, sizeof target);
+	target.size = sizeof target;
+	target.kind = MLN_RENDER_TARGET_KIND_OFFSCREEN;
+	target.data.offscreen.logical_size.width = (uint32_t)w;
+	target.data.offscreen.logical_size.height = (uint32_t)h;
+	mln_render_attach_options ao;
 	memset(&ao, 0, sizeof ao);
 	ao.size = sizeof ao;
 	ao.driver = MLN_RENDER_DRIVER_CORE_WORKER;
-	session = MLN_HANDLE_NULL;
 	mln_completion attached = cg_completion(0);
-	if (cg_failed("texture", mln_map_attach_graphics_device_texture(map, device, &desc, &ao, &session, &attached, &d), &d) != 0) {
+	if (cg_failed("texture", mln_map_attach_target(map, &target, device, &ao, &attached, &d), &d) != 0) {
 		return -1;
 	}
 	map_w = w;
@@ -365,9 +357,14 @@ static int cg_style(const cg_ml_job *job) {
 	}
 	char url[128];
 	snprintf(url, sizeof url, "http://127.0.0.1:8553/v1/mbgl/style?style=%s", id);
+	mln_json_document style;
+	memset(&style, 0, sizeof style);
+	style.size = sizeof style;
+	style.kind = MLN_JSON_DOCUMENT_KIND_URL;
+	style.data.url = mln_buffer_view_from_cstr(url);
 	mln_diagnostic d = cg_diag();
 	mln_completion c = cg_completion(0);
-	if (cg_failed("style", mln_map_set_style_url(map, mln_buffer_view_from_cstr(url), &c, &d), &d) != 0) {
+	if (cg_failed("style", mln_map_set_style(map, &style, &c, &d), &d) != 0) {
 		return -1;
 	}
 	snprintf(style_id, sizeof style_id, "%s", id);
@@ -447,7 +444,7 @@ static int cg_still(const cg_ml_job *drawn, const cg_ml_job *done, cg_stage *st)
 	copy_us = 0;
 	t0 = cg_usec();
 	read = cg_completion(1);
-	if (cg_failed("readback", mln_render_session_read_texture(session, &read, &d), &d) != 0 || slot.pixels == NULL) {
+	if (cg_failed("readback", mln_map_read_texture(map, &read, &d), &d) != 0 || slot.pixels == NULL) {
 		if (st != NULL) {
 			st->unpack = copy_us;
 			st->read = cg_usec() - t0;
@@ -476,6 +473,9 @@ static int cg_still(const cg_ml_job *drawn, const cg_ml_job *done, cg_stage *st)
 		mln_diagnostic sd = cg_diag();
 		if (mln_map_get_snapshot(map, snap, &sd) == MLN_STATUS_OK) {
 			snapped = snap->view;
+			if (snapped.size == 0) {
+				snapped.size = sizeof snapped;
+			}
 			got_view = 1;
 		}
 		free(snap);
@@ -567,11 +567,12 @@ int cg_ml_project(const double *lat, const double *lon, int n, double *x, double
 		return -1;
 	}
 	pthread_mutex_lock(&mu);
-	if (!have_view) {
+	if (!have_view || map == MLN_HANDLE_NULL) {
 		pthread_mutex_unlock(&mu);
 		return -1;
 	}
 	mln_map_view v = view;
+	mln_map m = map;
 	pthread_mutex_unlock(&mu);
 
 	mln_lat_lng *coords = calloc((size_t)n, sizeof *coords);
@@ -585,16 +586,8 @@ int cg_ml_project(const double *lat, const double *lon, int n, double *x, double
 		coords[i].latitude = lat[i];
 		coords[i].longitude = lon[i];
 	}
-	mln_map_projection proj = MLN_HANDLE_NULL;
 	mln_diagnostic d = cg_diag();
-	mln_status st = mln_map_projection_create(&v, &proj, &d);
-	if (st != MLN_STATUS_OK) {
-		free(coords);
-		free(pts);
-		return -1;
-	}
-	st = mln_map_projection_pixels_for_lat_lngs(proj, coords, (size_t)n, pts, &d);
-	mln_map_projection_release(proj);
+	mln_status st = mln_map_pixels_for_lat_lngs(m, &v, coords, (size_t)n, pts, &d);
 	if (st != MLN_STATUS_OK) {
 		free(coords);
 		free(pts);

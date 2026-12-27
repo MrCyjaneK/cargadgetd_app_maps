@@ -46,6 +46,20 @@ aarch64|arm64)
 	mln_rust=aarch64-unknown-linux-gnu
 	mln_artifact=sailfish-aarch64-egl
 	;;
+i486|i686)
+	mln_arch=i686
+	mln_platform=linux-gnu-i686
+	mln_zig=i686-linux-gnu
+	mln_rust=i686-unknown-linux-gnu
+	mln_artifact=sailfish-i686-egl
+	;;
+armv7l|armv7hl)
+	mln_arch=armv7
+	mln_platform=linux-gnu-armv7
+	mln_zig=armv7-linux-gnueabihf
+	mln_rust=armv7-unknown-linux-gnueabihf
+	mln_artifact=sailfish-armv7-egl
+	;;
 *)
 	echo "maps: unsupported architecture $(uname -m)" >&2
 	exit 1
@@ -56,6 +70,7 @@ cmake -S "$ffi" -B "$build" \
 	-DCMAKE_BUILD_TYPE=Release \
 	-DCMAKE_INSTALL_PREFIX="$prefix" \
 	-DCMAKE_INSTALL_LIBDIR=lib \
+	-DCMAKE_MODULE_PATH="$src/third-party/cmake" \
 	-DMLN_FFI_RENDER_BACKENDS="opengl" \
 	-DMLN_FFI_TARGET_ARCHITECTURE="$mln_arch" \
 	-DMLN_FFI_TARGET_PLATFORM="$mln_platform" \
